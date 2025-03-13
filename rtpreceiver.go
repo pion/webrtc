@@ -575,10 +575,16 @@ func (r *RTPReceiver) readRTP(b []byte, reader *TrackRemote) (n int, a intercept
 		return 0, nil, io.EOF
 	}
 
+	// SRTP source selection, packet processing and RTX recovery share a read order.
+	reader.readMu.Lock()
+	defer reader.readMu.Unlock()
+
 	r.mu.RLock()
 	var rtpInterceptor interceptor.RTPReader
+	var primary *srtpRTPReader
 	if t := r.streamsForTrack(reader); t != nil {
 		rtpInterceptor = t.rtpInterceptor
+		primary = t.rtpReader
 	}
 	r.mu.RUnlock()
 	if rtpInterceptor == nil {
@@ -612,6 +618,7 @@ func (r *RTPReceiver) readRTP(b []byte, reader *TrackRemote) (n int, a intercept
 		if a == nil {
 			a = make(interceptor.Attributes)
 		}
+		a.SetRTPHeader(nil)
 		a.Set(AttributeRtxPayloadType, packet.PayloadType)
 		a.Set(AttributeRtxSequenceNumber, packet.SequenceNumber)
 		a.Set(AttributeRtxSsrc, packet.SSRC)
@@ -619,8 +626,15 @@ func (r *RTPReceiver) readRTP(b []byte, reader *TrackRemote) (n int, a intercept
 		copy(b[2:4], b[headerLength:headerLength+2])
 		binary.BigEndian.PutUint32(b[8:12], uint32(reader.SSRC()))
 		copy(b[headerLength:n-2], b[headerLength+2:n])
+		n -= 2
 
-		return n - 2, a, nil
+		if primary == nil {
+			return n, a, nil
+		}
+		// Recovered media enters after the interceptors that observed the RTX packet on arrival.
+		if err = primary.recovered.Process(b[:n], a); err != nil {
+			return 0, a, err
+		}
 	}
 }
 
@@ -631,7 +645,6 @@ func (r *RTPReceiver) receiveForRid(
 	params RTPParameters,
 	streamInfo *interceptor.StreamInfo,
 	streams *streamsForSSRCResult,
-	peekedPackets []*peekedPacket,
 ) (*TrackRemote, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -649,7 +662,6 @@ func (r *RTPReceiver) receiveForRid(
 		r.tracks[i].track.codec = params.Codecs[0]
 		r.tracks[i].track.params = params
 		r.tracks[i].track.ssrc = SSRC(streamInfo.SSRC)
-		r.tracks[i].track.peekedPackets = peekedPackets
 		r.tracks[i].track.mu.Unlock()
 
 		r.tracks[i].streamInfo = streamInfo
