@@ -172,8 +172,9 @@ func (api *API) NewPeerConnection(configuration Configuration) (*PeerConnection,
 	}
 
 	pc.api = &API{
-		settingEngine: api.settingEngine,
-		interceptor:   i,
+		settingEngine:       api.settingEngine,
+		interceptor:         i,
+		defaultInterceptors: api.defaultInterceptors,
 	}
 
 	pc.api.mediaEngine = api.mediaEngine.copy()
@@ -2419,6 +2420,7 @@ func (pc *PeerConnection) handleIncomingSSRC(probe *simulcastProbe, ssrc SSRC) e
 
 		codec := params.Codecs[0]
 		streamInfo := createStreamInfo("", ssrc, 0, 0, codec.PayloadType, 0, 0, codec.RTPCodecCapability, params.HeaderExtensions)
+		streamInfo.Repair = probe.rsid != ""
 		result, err := pc.dtlsTransport.streamsForSSRC(ssrc, streamInfo)
 		if err != nil {
 			return err

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/pion/interceptor"
+	"github.com/pion/interceptor/pkg/jitterbuffer"
 	mock_interceptor "github.com/pion/interceptor/pkg/mock"
 	"github.com/pion/interceptor/pkg/stats"
 	"github.com/pion/interceptor/pkg/twcc"
@@ -522,6 +523,7 @@ func TestRTPReceiverRTXStreamInfoMimeType(t *testing.T) {
 				},
 			}
 			ir.Add(&mock_interceptor.Factory{
+				At:               interceptor.PositionNetwork,
 				NewInterceptorFn: func(_ string) (interceptor.Interceptor, error) { return mockInterceptor, nil },
 			})
 
@@ -560,6 +562,7 @@ func TestRTPReceiverRTXStreamInfoMimeType(t *testing.T) {
 
 			rtxCount := 0
 			for _, info := range boundStreamInfos {
+				assert.Equal(t, info.MimeType == MimeTypeRTX, info.Repair)
 				if info.MimeType == MimeTypeRTX {
 					rtxCount++
 				}
@@ -738,7 +741,7 @@ func TestRTPReceiverReadPullsRTXProbeThroughTWCC(t *testing.T) {
 	require.NoError(t, err)
 	registry.Add(factory)
 	var packetsRead atomic.Int32
-	registry.Add(&mock_interceptor.Factory{NewInterceptorFn: func(string) (interceptor.Interceptor, error) {
+	registry.Add(&mock_interceptor.Factory{At: interceptor.PositionNetwork, NewInterceptorFn: func(string) (interceptor.Interceptor, error) {
 		return &mock_interceptor.Interceptor{BindRemoteStreamFn: func(info *interceptor.StreamInfo, next interceptor.RTPProcessor) interceptor.RTPProcessor {
 			return interceptor.RTPProcessorFunc(func(b []byte, attributes interceptor.Attributes) error {
 				var header rtp.Header
@@ -784,28 +787,36 @@ func TestRTPReceiverReadPullsRTXProbeThroughTWCC(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, uint32(1111), packet.SSRC)
 	assert.Equal(t, int32(2), packetsRead.Load(), "both the RTX probe and primary packet must pass through interceptors")
-	select {
-	case report := <-feedback:
-		assert.Equal(t, uint16(77), report.BaseSequenceNumber)
-		assert.Equal(t, uint16(1), report.PacketStatusCount)
-	case <-time.After(time.Second):
-		require.FailNow(t, "RTX padding probe was not included in TWCC feedback")
+	checkFeedback := func(sequence uint16) {
+		t.Helper()
+		select {
+		case report := <-feedback:
+			assert.Equal(t, sequence, report.BaseSequenceNumber)
+			assert.Equal(t, uint16(1), report.PacketStatusCount)
+		case <-time.After(time.Second):
+			require.FailNowf(t, "missing TWCC feedback", "transport sequence %d", sequence)
+		}
 	}
+	checkFeedback(77)
 
-	send(&rtp.Packet{Header: rtp.Header{Version: 2, SSRC: 2222, PayloadType: 97, SequenceNumber: 2}, Payload: []byte{0, 42, 0xBB}})
+	repair := &rtp.Packet{Header: rtp.Header{Version: 2, SSRC: 2222, PayloadType: 97, SequenceNumber: 2}, Payload: []byte{0, 42, 0xBB}}
+	require.NoError(t, repair.SetExtension(uint8(extensionID), []byte{0, 78})) //nolint:gosec
+	send(repair)
 	packet, attributes, err := receiver.Track().ReadRTP()
 	require.NoError(t, err)
 	assert.Equal(t, uint32(1111), packet.SSRC)
 	assert.Equal(t, uint16(42), packet.SequenceNumber)
 	assert.Equal(t, uint16(2), attributes.Get(AttributeRtxSequenceNumber))
 	assert.Equal(t, uint32(2222), attributes.Get(AttributeRtxSsrc))
+	assert.Equal(t, int32(3), packetsRead.Load(), "recovery must not repeat network processing")
+	checkFeedback(78)
 }
 
 func TestRTPReceiverInterceptorDiscardsPacket(t *testing.T) {
 	for _, ssrc := range []uint32{1111, 2222} {
 		api := NewAPI()
-		api.interceptor = &mock_interceptor.Interceptor{BindRemoteStreamFn: func(_ *interceptor.StreamInfo, next interceptor.RTPProcessor) interceptor.RTPProcessor {
-			discard := true
+		api.interceptor = &mock_interceptor.Interceptor{BindRemoteStreamFn: func(info *interceptor.StreamInfo, next interceptor.RTPProcessor) interceptor.RTPProcessor {
+			discard := info.SSRC == ssrc
 
 			return interceptor.RTPProcessorFunc(func(b []byte, attributes interceptor.Attributes) error {
 				if discard {
@@ -829,6 +840,64 @@ func TestRTPReceiverInterceptorDiscardsPacket(t *testing.T) {
 		packet, _, err := receiver.Track().ReadRTP()
 		require.NoError(t, err)
 		assert.Equal(t, uint16(2), packet.SequenceNumber)
+	}
+}
+
+func TestRTPReceiverDefaultAttributesSurviveNextRead(t *testing.T) {
+	api := NewAPI()
+	var err error
+	api.interceptor, err = api.interceptorRegistry.Build(t.Name())
+	require.NoError(t, err)
+	t.Cleanup(func() { cleanupStats(t.Name()) })
+	receiver, send := newRTXReadTestReceiver(t, api)
+	read := func(seq uint16) interceptor.Attributes {
+		t.Helper()
+		send(&rtp.Packet{Header: rtp.Header{Version: 2, SSRC: 1111, PayloadType: 96, SequenceNumber: seq}, Payload: []byte{42}})
+		_, attributes, readErr := receiver.Track().ReadRTP()
+		require.NoError(t, readErr)
+
+		return attributes
+	}
+
+	first := read(1)
+	first.Set("value", 1)
+	second := read(2)
+	assert.Nil(t, second.Get("value"))
+	header, err := first.GetRTPHeader(nil)
+	require.NoError(t, err)
+	assert.Equal(t, uint16(1), header.SequenceNumber)
+	assert.Equal(t, 1, first.Get("value"))
+}
+
+func TestRTPReceiverInterceptorEmitsMultiplePackets(t *testing.T) {
+	api := NewAPI()
+	api.interceptor = &mock_interceptor.Interceptor{
+		BindRemoteStreamFn: func(_ *interceptor.StreamInfo, next interceptor.RTPProcessor) interceptor.RTPProcessor {
+			return interceptor.RTPProcessorFunc(func(packet []byte, _ interceptor.Attributes) error {
+				attributes := interceptor.Attributes{}
+				// Reuse both buffers, as a processor emitting recovered packets can do.
+				for _, value := range []byte{1, 2} {
+					packet[len(packet)-1] = value
+					attributes.Set("value", value)
+					if err := next.Process(packet, attributes); err != nil {
+						return err
+					}
+				}
+
+				return io.ErrUnexpectedEOF
+			})
+		},
+	}
+	receiver, send := newRTXReadTestReceiver(t, api)
+	send(&rtp.Packet{Header: rtp.Header{Version: 2, SSRC: 1111, PayloadType: 96}, Payload: []byte{0}})
+	// The first read reports the error. Both forwarded packets remain readable.
+	_, _, err := receiver.Track().ReadRTP()
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	for _, value := range []byte{1, 2} {
+		packet, attributes, readErr := receiver.Track().ReadRTP()
+		require.NoError(t, readErr)
+		assert.Equal(t, []byte{value}, packet.Payload)
+		assert.Equal(t, value, attributes.Get("value"))
 	}
 }
 
@@ -871,4 +940,39 @@ func TestRTPReceiverStopPreservesEarlierTrackError(t *testing.T) {
 	close(receiver.received)
 	require.ErrorIs(t, receiver.Stop(), want)
 	require.NoError(t, receiver.Stop())
+}
+
+// Recovered packets must share the jitter buffer with primary media.
+func TestRTPReceiverRTXRecoveryWithJitterBuffer(t *testing.T) {
+	t.Cleanup(test.CheckRoutines(t))
+	registry := &interceptor.Registry{}
+	jitterBuffer, err := jitterbuffer.NewInterceptor(jitterbuffer.WithBufferOptions(jitterbuffer.WithMinimumPacketCount(2)))
+	require.NoError(t, err)
+	registry.Add(jitterBuffer)
+	api := NewAPI(WithInterceptorRegistry(registry))
+	api.interceptor, err = registry.Build("")
+	require.NoError(t, err)
+	receiver, send := newRTXReadTestReceiver(t, api)
+
+	primary := func(seq uint16) *rtp.Packet {
+		return &rtp.Packet{Header: rtp.Header{Version: 2, SSRC: 1111, PayloadType: 96, SequenceNumber: seq}, Payload: []byte{0xAA}}
+	}
+	send(primary(100))
+	send(primary(101))
+	packet, _, err := receiver.Track().ReadRTP()
+	require.NoError(t, err)
+	assert.Equal(t, uint16(100), packet.SequenceNumber)
+
+	// A single RTX packet releases the preceding primary packet.
+	send(&rtp.Packet{Header: rtp.Header{Version: 2, SSRC: 2222, PayloadType: 97, SequenceNumber: 1}, Payload: []byte{0, 102, 0xAA}})
+	packet, attributes, err := receiver.Track().ReadRTP()
+	require.NoError(t, err)
+	assert.Equal(t, uint16(101), packet.SequenceNumber)
+	assert.Nil(t, attributes.Get(AttributeRtxSsrc))
+
+	send(primary(103))
+	packet, attributes, err = receiver.Track().ReadRTP()
+	require.NoError(t, err)
+	assert.Equal(t, uint16(102), packet.SequenceNumber)
+	assert.Equal(t, uint32(2222), attributes.Get(AttributeRtxSsrc))
 }
