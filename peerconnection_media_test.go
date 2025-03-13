@@ -173,9 +173,8 @@ func TestPeerConnection_Media_Sample(t *testing.T) {
 	}()
 
 	go func() {
-		parameters := sender.GetParameters()
-
 		<-awaitRTPSend
+		parameters := sender.GetParameters()
 		for {
 			time.Sleep(time.Millisecond * 100)
 			if routineErr := pcOffer.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{SenderSSRC: uint32(parameters.Encodings[0].SSRC), MediaSSRC: uint32(parameters.Encodings[0].SSRC)}}); routineErr != nil {
@@ -1867,24 +1866,20 @@ func TestPeerConnection_RIDSetRTX(t *testing.T) { //nolint:cyclop
 			ir := &interceptor.Registry{}
 			require.NoError(t, ConfigureNack(mediaEngine, ir))
 			ir.Add(&mock_interceptor.Factory{NewInterceptorFn: func(string) (interceptor.Interceptor, error) {
-				return &mock_interceptor.Interceptor{BindRemoteStreamFn: func(info *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
-					return interceptor.RTPReaderFunc(func(b []byte, attributes interceptor.Attributes) (int, interceptor.Attributes, error) {
-						// Interceptors may supply their own buffer to the underlying reader.
-						scratch := make([]byte, len(b))
-						n, attributes, readErr := reader.Read(scratch, attributes)
-						if readErr != nil {
-							return n, attributes, readErr
-						}
+				return &mock_interceptor.Interceptor{BindRemoteStreamFn: func(info *interceptor.StreamInfo, reader interceptor.RTPProcessor) interceptor.RTPProcessor {
+					return interceptor.RTPProcessorFunc(func(b []byte, attributes interceptor.Attributes) error {
+						// Interceptors may pass on a packet held in their own buffer.
+						scratch := slices.Clone(b)
 						var header rtp.Header
-						_, readErr = header.Unmarshal(scratch[:n])
-						assert.NoError(t, readErr)
+						_, err := header.Unmarshal(scratch)
+						assert.NoError(t, err)
 						assert.Equal(t, info.SSRC, header.SSRC)
 						if attributes == nil {
 							attributes = make(interceptor.Attributes)
 						}
 						attributes.Set("interceptor_ssrc", header.SSRC)
 
-						return copy(b, scratch[:n]), attributes, readErr
+						return reader.Process(scratch, attributes)
 					})
 				}}, nil
 			}})
@@ -2029,7 +2024,7 @@ func TestPeerConnection_RIDSetRTX(t *testing.T) { //nolint:cyclop
 				packet, attributes, readErr := track.ReadRTP()
 				require.NoError(t, readErr)
 				if attributes.Get(AttributeRtxSsrc) == uint32(2222) {
-					assert.Equal(t, uint32(2222), attributes.Get("interceptor_ssrc"))
+					assert.Equal(t, uint32(1111), attributes.Get("interceptor_ssrc"), "recovered RTX is reinjected into the primary chain")
 					assert.Equal(t, uint32(1111), packet.SSRC)
 					assert.Equal(t, uint8(96), packet.PayloadType)
 					assert.Equal(t, uint16(1), packet.SequenceNumber)
@@ -2059,7 +2054,7 @@ func TestPeerConnection_RIDSetRTX(t *testing.T) { //nolint:cyclop
 				if assert.NoError(t, readErr) {
 					assert.Equal(t, uint16(1), packet.SequenceNumber)
 					assert.Equal(t, uint32(2222), attributes.Get(AttributeRtxSsrc))
-					assert.Equal(t, uint32(2222), attributes.Get("interceptor_ssrc"))
+					assert.Equal(t, uint32(1111), attributes.Get("interceptor_ssrc"), "recovered RTX is reinjected into the primary chain")
 				}
 			}()
 			<-started

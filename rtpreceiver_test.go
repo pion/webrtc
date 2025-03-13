@@ -838,6 +838,35 @@ func TestRTPReceiverInterceptorDiscardsPacket(t *testing.T) {
 	}
 }
 
+func TestRTPReceiverInterceptorEmitsMultiplePackets(t *testing.T) {
+	api := NewAPI()
+	api.interceptor = &mock_interceptor.Interceptor{
+		BindRemoteStreamFn: func(_ *interceptor.StreamInfo, next interceptor.RTPProcessor) interceptor.RTPProcessor {
+			return interceptor.RTPProcessorFunc(func(packet []byte, _ interceptor.Attributes) error {
+				attributes := interceptor.Attributes{}
+				// Reuse both buffers, as a processor emitting recovered packets can do.
+				for _, value := range []byte{1, 2} {
+					packet[len(packet)-1] = value
+					attributes.Set("value", value)
+					if err := next.Process(packet, attributes); err != nil {
+						return err
+					}
+				}
+
+				return nil
+			})
+		},
+	}
+	receiver, send := newRTXReadTestReceiver(t, api)
+	send(&rtp.Packet{Header: rtp.Header{Version: 2, SSRC: 1111, PayloadType: 96}, Payload: []byte{0}})
+	for _, value := range []byte{1, 2} {
+		packet, attributes, err := receiver.Track().ReadRTP()
+		require.NoError(t, err)
+		assert.Equal(t, []byte{value}, packet.Payload)
+		assert.Equal(t, value, attributes.Get("value"))
+	}
+}
+
 type rtxTestBuffer struct{ *packetio.Buffer }
 
 func (b *rtxTestBuffer) Read(p []byte) (int, error) {
