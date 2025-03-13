@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -236,6 +237,7 @@ func (r *RTPReceiver) startReceive(parameters RTPReceiveParameters) error { //no
 			rtxCodec.RTCPFeedback = nil
 			rtxCodec.MimeType = MimeTypeRTX
 			streamInfo := createStreamInfo("", rtxSsrc, 0, 0, 0, 0, 0, rtxCodec, globalParams.HeaderExtensions)
+			streamInfo.Repair = true
 			result, err = r.transport.streamsForSSRC(rtxSsrc, streamInfo)
 			if err != nil {
 				return err
@@ -575,6 +577,34 @@ func (r *RTPReceiver) streamsForTrack(t *TrackRemote) *trackStreams {
 	return nil
 }
 
+// Validate both payload types before a repair can clear a NACK on the primary stream.
+func (r *RTPReceiver) primaryPayloadTypeForRTX(rtxPT PayloadType) (PayloadType, bool) {
+	payloads := r.remotePayloadTypes()
+	if !payloads.accepts(rtxPT) {
+		return 0, false
+	}
+
+	// Repair RIDs can use RTX omitted from the receiver's codec preferences.
+	rtx, kind, err := r.api.mediaEngine.getCodecByPayload(rtxPT)
+	if err != nil || kind != r.kind || !strings.EqualFold(rtx.MimeType, MimeTypeRTX) || rtx.rtxPayloadType == nil {
+		return 0, false
+	}
+	pt := *rtx.rtxPayloadType
+	if !payloads.accepts(pt) {
+		return 0, false
+	}
+
+	var codecs []RTPCodecParameters
+	if payloads != nil {
+		codecs = payloads.codecs
+	} else {
+		codecs = r.getParameters(nil).Codecs
+	}
+	primary := findCodecByPayload(codecs, pt)
+
+	return pt, primary != nil && !strings.EqualFold(primary.MimeType, MimeTypeRTX)
+}
+
 // readRTP should only be called by a track, this only exists so we can keep state in one place.
 func (r *RTPReceiver) readRTP(b []byte, reader *TrackRemote) (n int, a interceptor.Attributes, err error) { //nolint:cyclop
 	select {
@@ -583,10 +613,15 @@ func (r *RTPReceiver) readRTP(b []byte, reader *TrackRemote) (n int, a intercept
 		return 0, nil, io.EOF
 	}
 
+	reader.readMu.Lock()
+	defer reader.readMu.Unlock()
+
 	r.mu.RLock()
 	var rtpInterceptor interceptor.RTPReader
+	var primary *srtpRTPReader
 	if t := r.streamsForTrack(reader); t != nil {
 		rtpInterceptor = t.rtpInterceptor
+		primary = t.rtpReader
 	}
 	r.mu.RUnlock()
 	if rtpInterceptor == nil {
@@ -600,26 +635,22 @@ func (r *RTPReceiver) readRTP(b []byte, reader *TrackRemote) (n int, a intercept
 		if n < 12 {
 			continue
 		}
-		if reader.RtxSSRC() == 0 || binary.BigEndian.Uint32(b[8:12]) != uint32(reader.RtxSSRC()) {
+		if rtxSSRC := reader.RtxSSRC(); rtxSSRC == 0 || binary.BigEndian.Uint32(b[8:12]) != uint32(rtxSSRC) {
 			return n, a, nil
 		}
 		var packet rtp.Packet
 		if packet.Unmarshal(b[:n]) != nil || len(packet.Payload) < 2 {
 			continue
 		}
-		headerLength := n - len(packet.Payload) - int(packet.Header.PaddingSize)
-		// Use the negotiated association, including when RTX arrives before primary RTP.
-		payloadType := reader.PayloadType()
-		codec, _, codecErr := r.api.mediaEngine.getCodecByPayload(PayloadType(packet.PayloadType))
-		if codecErr == nil {
-			if codec.rtxPayloadType == nil {
-				continue
-			}
-			payloadType = *codec.rtxPayloadType
+		payloadType, ok := r.primaryPayloadTypeForRTX(PayloadType(packet.PayloadType))
+		if !ok {
+			continue
 		}
+		headerLength := n - len(packet.Payload) - int(packet.Header.PaddingSize)
 		if a == nil {
 			a = make(interceptor.Attributes)
 		}
+		a.SetRTPHeader(nil)
 		a.Set(AttributeRtxPayloadType, packet.PayloadType)
 		a.Set(AttributeRtxSequenceNumber, packet.SequenceNumber)
 		a.Set(AttributeRtxSsrc, packet.SSRC)
@@ -627,8 +658,15 @@ func (r *RTPReceiver) readRTP(b []byte, reader *TrackRemote) (n int, a intercept
 		copy(b[2:4], b[headerLength:headerLength+2])
 		binary.BigEndian.PutUint32(b[8:12], uint32(reader.SSRC()))
 		copy(b[headerLength:n-2], b[headerLength+2:n])
+		n -= 2
 
-		return n - 2, a, nil
+		if primary == nil {
+			return n, a, nil
+		}
+		// Recovered media enters after the interceptors that observed the RTX packet on arrival.
+		if err = primary.processRecovered(b[:n], a); err != nil {
+			return 0, a, err
+		}
 	}
 }
 

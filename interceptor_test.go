@@ -5,14 +5,11 @@
 
 package webrtc
 
-//
 import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"reflect"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +19,7 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
+	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/transport/v5/test"
 	"github.com/pion/transport/v5/vnet"
 	"github.com/pion/webrtc/v5/pkg/media"
@@ -168,6 +166,7 @@ func Test_Interceptor_BindUnbind(t *testing.T) { //nolint:cyclop
 	}
 	ir := &interceptor.Registry{}
 	ir.Add(&mock_interceptor.Factory{
+		At:               interceptor.PositionNetwork,
 		NewInterceptorFn: func(_ string) (interceptor.Interceptor, error) { return mockInterceptor, nil },
 	})
 
@@ -434,13 +433,6 @@ func testInterceptorNack(t *testing.T, requestNack bool) { //nolint:cyclop
 	pc1, err := api.NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
 
-	pc1Connected := make(chan struct{})
-	pc1.OnConnectionStateChange(func(state PeerConnectionState) {
-		if state == PeerConnectionStateConnected {
-			close(pc1Connected)
-		}
-	})
-
 	track1, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
 	assert.NoError(t, err)
 	sender, err := pc1.AddTrack(track1)
@@ -449,6 +441,7 @@ func testInterceptorNack(t *testing.T, requestNack bool) { //nolint:cyclop
 	pc2, err := NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
 
+	connected := untilConnectionState(PeerConnectionStateConnected, pc1, pc2)
 	done := make(chan struct{})
 	pc2.OnTrack(func(track2 *TrackRemote, _ *RTPReceiver) {
 		for i := range numPackets {
@@ -479,7 +472,7 @@ func testInterceptorNack(t *testing.T, requestNack bool) { //nolint:cyclop
 	err = pc1.SetRemoteDescription(*pc2.LocalDescription())
 	assert.NoError(t, err)
 
-	<-pc1Connected
+	<-connected
 
 	var gotNack atomic.Bool
 	rtcpDone := make(chan struct{})
@@ -552,188 +545,79 @@ func testInterceptorNack(t *testing.T, requestNack bool) { //nolint:cyclop
 	}
 }
 
-// Verifies correct NACK/RTX behavior and reproduces the scenario from
-// Pion Issue #3063. The second RTP packet is intentionally dropped; the test
-// expects exactly one NACK and one RTX for this lost packet. After both events
-// occur, a short grace period ensures no duplicate NACK/RTX messages appear.
-// Any additional NACK or RTX triggers a test failure.
-func TestNackTriggersSingleRTX(t *testing.T) { //nolint:cyclop
-	t.Skip()
-	defer test.TimeOut(time.Second * 10).Stop()
-
-	type RTXTestState struct {
-		sync.Mutex
-
-		lostSeq   uint16
-		nackCount int
-		rtxCount  int
-
-		inGrace    bool
-		isClosed   bool
-		graceTimer chan struct{}
-		done       chan struct{}
-
-		errorMessage string
-	}
-
-	state := &RTXTestState{
-		done:       make(chan struct{}, 1),
-		graceTimer: make(chan struct{}, 1),
-	}
-
+// TestNackTriggersSingleRTX verifies that recovery stops NACKs for the lost packet (#3063).
+func TestNackTriggersSingleRTX(t *testing.T) {
+	defer test.TimeOut(10 * time.Second).Stop()
 	pcOffer, pcAnswer, wan := createVNetPair(t, nil)
+	defer func() {
+		closePairNow(t, pcOffer, pcAnswer)
+		assert.NoError(t, wan.Stop())
+	}()
 
-	mediaPacketCount := 0
+	track, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+	require.NoError(t, err)
+	sender, err := pcOffer.AddTrack(track)
+	require.NoError(t, err)
+	tracks := make(chan *TrackRemote, 1)
+	pcAnswer.OnTrack(func(remote *TrackRemote, _ *RTPReceiver) { tracks <- remote })
+	connected := untilConnectionState(PeerConnectionStateConnected, pcOffer, pcAnswer)
+	require.NoError(t, signalPair(pcOffer, pcAnswer))
+	<-connected
 
+	encoding := sender.GetParameters().Encodings[0]
+	require.NotZero(t, encoding.RTX.SSRC)
+	var retransmissions atomic.Uint32
 	wan.AddChunkFilter(func(c vnet.Chunk) bool {
-		h := &rtp.Header{}
-		if _, err := h.Unmarshal(c.UserData()); err != nil {
+		var header rtp.Header
+		if _, parseErr := header.Unmarshal(c.UserData()); parseErr != nil {
 			return true
 		}
-
-		if h.PayloadType == 96 {
-			state.Lock()
-			mediaPacketCount++
-			state.Unlock()
-
-			if mediaPacketCount == 2 {
-				state.Lock()
-				state.lostSeq = h.SequenceNumber
-				state.Unlock()
-
-				return false
-			}
+		if header.SSRC == uint32(encoding.RTX.SSRC) {
+			retransmissions.Add(1)
 		}
 
-		return true
+		return header.SSRC != uint32(encoding.SSRC) || header.SequenceNumber != 2
 	})
 
-	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8, ClockRate: 90000}, "video", "pion")
-	assert.NoError(t, err)
-
-	rtpSender, err := pcOffer.AddTrack(track)
-	assert.NoError(t, err)
-
-	startGracePeriod := func() {
-		if state.inGrace {
-			return
-		}
-
-		state.inGrace = true
-
-		go func() {
-			time.Sleep(500 * time.Millisecond)
-			close(state.graceTimer)
-		}()
+	for _, seq := range []uint16{1, 2, 3} {
+		require.NoError(t, track.WriteRTP(&rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: seq}, Payload: []byte{42}}))
+	}
+	remote := <-tracks
+	require.NoError(t, remote.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for _, seq := range []uint16{1, 3} {
+		packet, _, readErr := remote.ReadRTP()
+		require.NoError(t, readErr)
+		require.Equal(t, seq, packet.SequenceNumber)
 	}
 
-	triggerFailure := func(msg string) {
-		if state.isClosed {
-			return
+	// Reading the first NACK triggers the retransmission. Keep reading RTCP
+	// for several more NACK intervals after the repair reaches the receiver.
+	require.NoError(t, sender.SetReadDeadline(time.Now().Add(time.Second)))
+	nacks := 0
+	for {
+		packets, _, readErr := sender.ReadRTCP()
+		if errors.Is(readErr, packetio.ErrTimeout) {
+			break
 		}
-		state.errorMessage = msg
-		state.isClosed = true
-		close(state.done)
-	}
-
-	go func() {
-		rtcpBuf := make([]byte, 1500)
-		for {
-			n, _, rtcpErr := rtpSender.Read(rtcpBuf)
-			if rtcpErr != nil {
-				return
-			}
-
-			ps, err2 := rtcp.Unmarshal(rtcpBuf[:n])
-			assert.NoError(t, err2)
-
-			for _, p := range ps {
-				pn, ok := p.(*rtcp.TransportLayerNack)
-				if !ok {
-					continue
-				}
-
-				packetID := pn.Nacks[0].PacketID
-
-				state.Lock()
-				if packetID == state.lostSeq {
-					state.nackCount++
-
-					if state.nackCount == 1 && state.rtxCount == 1 && !state.inGrace {
-						startGracePeriod()
-					}
-
-					if state.nackCount > 1 && state.inGrace {
-						triggerFailure(fmt.Sprintf("received multiple NACKs for lost packet (seq=%d)", state.lostSeq))
-						state.Unlock()
-
-						return
-					}
-				}
-				state.Unlock()
-			}
-		}
-	}()
-
-	pcAnswer.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
-		for {
-			pkt, _, readRTPErr := track.ReadRTP()
-			if errors.Is(readRTPErr, io.EOF) {
-				return
-			} else if pkt.PayloadType == 0 {
+		require.NoError(t, readErr)
+		for _, packet := range packets {
+			nack, ok := packet.(*rtcp.TransportLayerNack)
+			if !ok {
 				continue
 			}
-
-			state.Lock()
-			if pkt.SequenceNumber == state.lostSeq {
-				state.rtxCount++
-
-				if state.nackCount == 1 && state.rtxCount == 1 && !state.inGrace {
-					startGracePeriod()
-				}
-
-				if state.rtxCount > 1 && state.inGrace {
-					triggerFailure(fmt.Sprintf("received multiple RTX retransmissions for lost packet (seq=%d)", state.lostSeq))
-					state.Unlock()
-
-					return
-				}
-			}
-			state.Unlock()
+			nacks++
+			require.Equal(t, 1, nacks, "received a duplicate NACK")
+			require.Equal(t, uint32(encoding.SSRC), nack.MediaSSRC)
+			require.Equal(t, []rtcp.NackPair{{PacketID: 2}}, nack.Nacks)
+			repaired, attributes, repairErr := remote.ReadRTP()
+			require.NoError(t, repairErr)
+			require.Equal(t, uint16(2), repaired.SequenceNumber)
+			require.Equal(t, uint32(encoding.RTX.SSRC), attributes.Get(AttributeRtxSsrc))
+			require.NoError(t, sender.SetReadDeadline(time.Now().Add(500*time.Millisecond)))
 		}
-	})
-
-	assert.NoError(t, signalPair(pcOffer, pcAnswer))
-
-	func() {
-		for {
-			select {
-			case <-time.After(20 * time.Millisecond):
-				writeErr := track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: time.Second})
-				assert.NoError(t, writeErr)
-
-			case <-state.done:
-				state.Lock()
-				msg := state.errorMessage
-				state.Unlock()
-
-				assert.FailNow(t, msg)
-
-				return
-			case <-state.graceTimer:
-
-				return
-			}
-		}
-	}()
-
-	assert.NoError(t, wan.Stop())
-	closePairNow(t, pcOffer, pcAnswer)
-
-	state.Lock()
-	assert.Equal(t, 1, state.nackCount)
-	assert.Equal(t, 1, state.rtxCount)
-	state.Unlock()
+	}
+	assert.Equal(t, 1, nacks)
+	assert.Equal(t, uint32(1), retransmissions.Load())
 }
 
 // TestNackNotSentForRTX verifies that NACKs are never emitted with

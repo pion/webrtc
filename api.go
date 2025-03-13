@@ -19,6 +19,7 @@ type API struct {
 	settingEngine       *SettingEngine
 	mediaEngine         *MediaEngine
 	interceptorRegistry *interceptor.Registry
+	defaultInterceptors bool
 
 	interceptor interceptor.Interceptor // Generated per PeerConnection
 }
@@ -52,6 +53,7 @@ func NewAPI(options ...func(*API)) *API {
 	}
 
 	if api.interceptorRegistry == nil {
+		api.defaultInterceptors = true
 		api.interceptorRegistry = &interceptor.Registry{}
 		err := RegisterDefaultInterceptorsWithOptions(api.mediaEngine, api.interceptorRegistry,
 			WithInterceptorLoggerFactory(api.settingEngine.LoggerFactory))
