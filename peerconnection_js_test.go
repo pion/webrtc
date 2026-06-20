@@ -47,8 +47,8 @@ func TestValueToICECandidate(t *testing.T) {
 				RelatedPort:    0,
 			},
 		}, {
-			// Both are present, Chrome/Webkit-style takes precedent:
-			`{"candidate":"1966762133 1 udp 2122260222 192.168.20.128 47298 typ srflx raddr 203.0.113.1 rport 5000", "foundation":"1966762134", "component":"rtp", "protocol":"udp", "priority":2122260223, "address":"192.168.20.129", "port":47299, "type":"host", "relatedAddress":null}`,
+			// Typed fields only, sdpMid and sdpMLineIndex are kept:
+			`{"foundation":"1966762134", "component":"rtp", "protocol":"udp", "priority":2122260223, "address":"192.168.20.129", "port":47299, "type":"host", "relatedAddress":null, "sdpMid":"1", "sdpMLineIndex":1}`,
 			ICECandidate{
 				Foundation:     "1966762134",
 				Priority:       2122260223,
@@ -59,6 +59,25 @@ func TestValueToICECandidate(t *testing.T) {
 				Component:      1,
 				RelatedAddress: "<null>",
 				RelatedPort:    0,
+				SDPMid:         "1",
+				SDPMLineIndex:  1,
+			},
+		}, {
+			// Both are present, the candidate string takes precedent:
+			`{"candidate":"1966762133 1 udp 2122260222 192.168.20.128 47298 typ srflx raddr 203.0.113.1 rport 5000", "foundation":"1966762134", "component":"rtp", "protocol":"udp", "priority":2122260223, "address":"192.168.20.129", "port":47299, "type":"host", "relatedAddress":null, "sdpMid":"1", "sdpMLineIndex":1}`,
+			ICECandidate{
+				Foundation:     "1966762133",
+				Priority:       2122260222,
+				Address:        "192.168.20.128",
+				Protocol:       ICEProtocolUDP,
+				Port:           47298,
+				Typ:            ICECandidateTypeSrflx,
+				Component:      1,
+				RelatedAddress: "203.0.113.1",
+				RelatedPort:    5000,
+				SDPMid:         "1",
+				SDPMLineIndex:  1,
+				extensions:     []ice.CandidateExtension{{Key: "raddr", Value: "203.0.113.1"}, {Key: "rport", Value: "5000"}},
 			},
 		},
 	}
