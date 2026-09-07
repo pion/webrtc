@@ -1086,12 +1086,12 @@ func (pc *PeerConnection) CreateAnswer(options *AnswerOptions) (SessionDescripti
 // 4.4.1.6 Set the SessionDescription
 //
 //nolint:cyclop
-func (pc *PeerConnection) setDescription(sd *SessionDescription, op stateChangeOp) error {
+func (pc *PeerConnection) setDescription(sd *SessionDescription, op stateChangeOp) (SignalingState, error) {
 	switch {
 	case pc.isClosed.Load():
-		return &rtcerr.InvalidStateError{Err: ErrConnectionClosed}
+		return SignalingStateUnknown, &rtcerr.InvalidStateError{Err: ErrConnectionClosed}
 	case NewSDPType(sd.Type.String()) == SDPTypeUnknown:
-		return &rtcerr.TypeError{
+		return SignalingStateUnknown, &rtcerr.TypeError{
 			Err: fmt.Errorf("%w: '%d' is not a valid enum value of type SDPType", errPeerConnSDPTypeInvalidValue, sd.Type),
 		}
 	}
@@ -1222,10 +1222,9 @@ func (pc *PeerConnection) setDescription(sd *SessionDescription, op stateChangeO
 			pc.onNegotiationNeeded()
 			pc.mu.Unlock()
 		}
-		pc.onSignalingStateChange(nextState)
 	}
 
-	return err
+	return nextState, err
 }
 
 // SetLocalDescription sets the SessionDescription of the local peer
@@ -1259,9 +1258,13 @@ func (pc *PeerConnection) SetLocalDescription(desc SessionDescription) error {
 	if err := desc.parsed.UnmarshalString(desc.SDP); err != nil {
 		return err
 	}
-	if err := pc.setDescription(&desc, stateChangeOpSetLocal); err != nil {
+	nextState, err := pc.setDescription(&desc, stateChangeOpSetLocal)
+	if err != nil {
 		return err
 	}
+	// Dispatch after applying the description so handlers see consistent state.
+	defer pc.onSignalingStateChange(nextState)
+
 	pc.dtlsTransport.lock.Lock()
 	pc.dtlsTransport.setLocalCertificateStats()
 	pc.dtlsTransport.lock.Unlock()
@@ -1474,9 +1477,12 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 		return &rtcerr.InvalidAccessError{Err: errPeerConnRemoteOfferDTLSRoleConflict}
 	}
 
-	if err = pc.setDescription(&desc, stateChangeOpSetRemote); err != nil {
+	nextState, err := pc.setDescription(&desc, stateChangeOpSetRemote)
+	if err != nil {
 		return err
 	}
+	// Dispatch after applying the description so handlers see consistent state.
+	defer pc.onSignalingStateChange(nextState)
 
 	if err = pc.api.mediaEngine.updateFromRemoteDescription(*desc.parsed); err != nil {
 		return err
