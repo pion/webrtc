@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"slices"
 	"sync"
@@ -23,6 +22,13 @@ import (
 )
 
 const sctpMaxChannels = uint16(65535)
+
+// defaultSCTPDataChannelOpenTimeout bounds how long an accepted SCTP stream may
+// wait for its DCEP DATA_CHANNEL_OPEN before the stream is closed.
+const defaultSCTPDataChannelOpenTimeout = 10 * time.Second
+
+// Bound OPEN workers, including those waiting to deliver callbacks.
+const maxPendingDataChannelOpens = 64
 
 var errDataChannelIDInUse = errors.New("data channel ID is in use")
 
@@ -58,7 +64,8 @@ func newSCTPTransportMetadata(metadata sctp.AssociationMetadata) SCTPTransportMe
 
 // SCTPTransport provides details about the SCTP transport.
 type SCTPTransport struct {
-	lock sync.RWMutex
+	lock                sync.RWMutex
+	dataChannelAcceptMu sync.Mutex
 
 	dtlsTransport *DTLSTransport
 
@@ -367,9 +374,11 @@ func (r *SCTPTransport) claimIncomingDataChannelStream(assoc *sctp.Association, 
 	return true
 }
 
-//nolint:cyclop
+// acceptDataChannels accepts incoming SCTP streams and opens a DataChannel
+// for each of them. It only returns when the association stops producing
+// streams; a failure on a single stream never ends the loop.
 func (r *SCTPTransport) acceptDataChannels(assoc *sctp.Association) {
-ACCEPT:
+	pendingOpens := make(chan struct{}, maxPendingDataChannelOpens)
 	for r.association() == assoc {
 		stream, err := assoc.AcceptStream()
 		if err != nil {
@@ -379,87 +388,132 @@ ACCEPT:
 		if !r.claimIncomingDataChannelStream(assoc, stream) {
 			continue
 		}
-
 		stream.SetDefaultPayloadType(sctp.PayloadTypeWebRTCBinary)
-		dc, err := datachannel.Server(stream, &datachannel.Config{
-			LoggerFactory: r.api.settingEngine.LoggerFactory,
-		})
-		if errors.Is(err, io.EOF) {
-			// A stream reset may arrive while we wait for its OPEN.
-			_ = stream.Close()
 
-			continue
-		}
-		if err != nil {
-			r.log.Errorf("Failed to accept data channel: %v", err)
-			r.onError(err)
-			r.onClose(err)
-
-			return
-		}
-
-		var (
-			maxRetransmits    *uint16
-			maxPacketLifeTime *uint16
-		)
-		val := uint16(dc.Config.ReliabilityParameter) //nolint:gosec //G115
-		ordered := true
-
-		switch dc.Config.ChannelType {
-		case datachannel.ChannelTypeReliable:
-			ordered = true
-		case datachannel.ChannelTypeReliableUnordered:
-			ordered = false
-		case datachannel.ChannelTypePartialReliableRexmit:
-			ordered = true
-			maxRetransmits = &val
-		case datachannel.ChannelTypePartialReliableRexmitUnordered:
-			ordered = false
-			maxRetransmits = &val
-		case datachannel.ChannelTypePartialReliableTimed:
-			ordered = true
-			maxPacketLifeTime = &val
-		case datachannel.ChannelTypePartialReliableTimedUnordered:
-			ordered = false
-			maxPacketLifeTime = &val
+		// Wait for the DCEP OPEN off the accept loop, so a stream whose OPEN is
+		// delayed or lost cannot block every stream accepted after it.
+		select {
+		case pendingOpens <- struct{}{}:
+			go func() {
+				defer func() { <-pendingOpens }()
+				r.openAcceptedDataChannel(assoc, stream)
+			}()
 		default:
-		}
-
-		sid := dc.StreamIdentifier()
-		rtcDC, err := r.api.newDataChannel(&DataChannelParameters{
-			ID:                &sid,
-			Label:             dc.Config.Label,
-			Protocol:          dc.Config.Protocol,
-			Negotiated:        dc.Config.Negotiated,
-			Ordered:           ordered,
-			MaxPacketLifeTime: maxPacketLifeTime,
-			MaxRetransmits:    maxRetransmits,
-		}, r, r.api.settingEngine.LoggerFactory.NewLogger("ortc"))
-		if err != nil {
-			// This data channel is invalid. Close it and log an error.
-			if err1 := dc.Close(); err1 != nil {
-				r.log.Errorf("Failed to close invalid data channel: %v", err1)
-			}
-			r.log.Errorf("Failed to accept data channel: %v", err)
-			r.onError(err)
-			// We've received a datachannel with invalid configuration. We can still receive other datachannels.
-			continue ACCEPT
-		}
-
-		<-r.onDataChannel(rtcDC)
-		rtcDC.handleOpen(dc, true, dc.Config.Negotiated)
-
-		r.lock.Lock()
-		r.dataChannelsOpened++
-		handler := r.onDataChannelOpenedHandler
-		r.lock.Unlock()
-
-		if handler != nil {
-			handler(rtcDC)
+			// Waiting for capacity here would block every later stream again.
+			closeErr := stream.Close()
+			r.log.Debugf("Closing excess incoming stream %d: %v", stream.StreamIdentifier(), closeErr)
 		}
 	}
 
 	r.onClose(nil)
+}
+
+// openAcceptedDataChannel waits, bounded by the DataChannel open timeout, for
+// the DCEP OPEN on an accepted stream and then announces the DataChannel.
+// Any failure closes just this stream.
+//
+//nolint:cyclop
+func (r *SCTPTransport) openAcceptedDataChannel(assoc *sctp.Association, stream *sctp.Stream) {
+	sid := stream.StreamIdentifier()
+
+	timeout := r.api.settingEngine.sctp.dataChannelOpenTimeout
+	if timeout <= 0 {
+		timeout = defaultSCTPDataChannelOpenTimeout
+	}
+
+	dc, err := func() (*datachannel.DataChannel, error) {
+		if err := stream.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+			return nil, err
+		}
+
+		dc, err := datachannel.Server(stream, &datachannel.Config{
+			LoggerFactory: r.api.settingEngine.LoggerFactory,
+		})
+		// Cancel the timer even when parsing OPEN or sending ACK failed.
+		deadlineErr := stream.SetReadDeadline(time.Time{})
+		if err != nil {
+			return nil, err
+		}
+
+		return dc, deadlineErr
+	}()
+	if err != nil {
+		r.log.Warnf("Failed to open incoming data channel on stream %d: %v", sid, err)
+		if closeErr := stream.Close(); closeErr != nil {
+			r.log.Debugf("Failed to close stream %d: %v", sid, closeErr)
+		}
+
+		return
+	}
+
+	// Only the OPEN reads run concurrently; application callbacks remain serial.
+	r.dataChannelAcceptMu.Lock()
+	defer r.dataChannelAcceptMu.Unlock()
+
+	if r.association() != assoc {
+		_ = dc.Close()
+
+		return
+	}
+
+	var (
+		maxRetransmits    *uint16
+		maxPacketLifeTime *uint16
+	)
+	val := uint16(dc.Config.ReliabilityParameter) //nolint:gosec //G115
+	ordered := true
+
+	switch dc.Config.ChannelType {
+	case datachannel.ChannelTypeReliable:
+		ordered = true
+	case datachannel.ChannelTypeReliableUnordered:
+		ordered = false
+	case datachannel.ChannelTypePartialReliableRexmit:
+		ordered = true
+		maxRetransmits = &val
+	case datachannel.ChannelTypePartialReliableRexmitUnordered:
+		ordered = false
+		maxRetransmits = &val
+	case datachannel.ChannelTypePartialReliableTimed:
+		ordered = true
+		maxPacketLifeTime = &val
+	case datachannel.ChannelTypePartialReliableTimedUnordered:
+		ordered = false
+		maxPacketLifeTime = &val
+	default:
+	}
+
+	rtcDC, err := r.api.newDataChannel(&DataChannelParameters{
+		ID:                &sid,
+		Label:             dc.Config.Label,
+		Protocol:          dc.Config.Protocol,
+		Negotiated:        dc.Config.Negotiated,
+		Ordered:           ordered,
+		MaxPacketLifeTime: maxPacketLifeTime,
+		MaxRetransmits:    maxRetransmits,
+	}, r, r.api.settingEngine.LoggerFactory.NewLogger("ortc"))
+	if err != nil {
+		// This data channel is invalid. Close it and log an error.
+		if err1 := dc.Close(); err1 != nil {
+			r.log.Errorf("Failed to close invalid data channel: %v", err1)
+		}
+		r.log.Errorf("Failed to accept data channel: %v", err)
+		r.onError(err)
+
+		return
+	}
+
+	<-r.onDataChannel(rtcDC)
+	rtcDC.handleOpen(dc, true, dc.Config.Negotiated)
+
+	r.lock.Lock()
+	r.dataChannelsOpened++
+	handler := r.onDataChannelOpenedHandler
+	r.lock.Unlock()
+
+	if handler != nil {
+		handler(rtcDC)
+	}
 }
 
 // OnError sets an event handler which is invoked when the SCTP Association errors.
