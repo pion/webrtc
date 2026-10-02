@@ -668,6 +668,14 @@ func addTransceiverSDP(
 	if mediaSection.remoteOffer != nil && !hasCommonCodec(mediaSection.remoteOffer, codecs) {
 		codecs = nil
 	}
+	if transceiver.stopped.Load() {
+		media.MediaName.Port.Value = 0
+		media.MediaName.Formats = []string{"0"}
+		descr.WithMedia(media.WithValueAttribute(sdp.AttrKeyMID, midValue).
+			WithPropertyAttribute(sdp.AttrKeyInactive))
+
+		return false, nil
+	}
 	if len(codecs) == 0 {
 		// A new offer needs codecs for each sender.
 		if mediaSection.remoteOffer == nil && transceiver.Sender() != nil {
