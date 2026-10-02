@@ -1401,6 +1401,12 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 	}
 
 	iceDetails, err := extractICEDetails(desc.parsed, pc.log)
+	allRejected := !slices.ContainsFunc(desc.parsed.MediaDescriptions, func(media *sdp.MediaDescription) bool {
+		return !isRejectedMediaSection(media)
+	})
+	if errors.Is(err, ErrSessionDescriptionMissingIceUfrag) && allRejected && pc.CurrentRemoteDescription() != nil {
+		iceDetails, err = &sdpICEDetails{}, nil
+	}
 	if err != nil {
 		return err
 	}
@@ -1477,9 +1483,14 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 			}
 
 			transceiver, localTransceivers = findByMid(midValue, localTransceivers)
-			if transceiver == nil {
+			switch {
+			case transceiver == nil:
 				transceiver, localTransceivers = satisfyTypeAndDirection(kind, direction, localTransceivers)
-			} else if direction == RTPTransceiverDirectionInactive {
+			case isRejectedMediaSection(media):
+				if err = transceiver.Stop(); err != nil {
+					return err
+				}
+			case direction == RTPTransceiverDirectionInactive:
 				if err = transceiver.deactivate(); err != nil {
 					return err
 				}
@@ -1542,7 +1553,8 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 		}
 	}
 
-	if isRenegotiation && pc.iceTransport.haveRemoteCredentialsChange(iceDetails.Ufrag, iceDetails.Password) {
+	if isRenegotiation && iceDetails.Ufrag != "" &&
+		pc.iceTransport.haveRemoteCredentialsChange(iceDetails.Ufrag, iceDetails.Password) {
 		// An ICE Restart only happens implicitly for a SetRemoteDescription of type offer
 		if !weOffer {
 			if err = pc.iceTransport.restart(); err != nil {
