@@ -2029,6 +2029,76 @@ func TestStatsReport_DataChannelsHaveDistinctStableIDs(t *testing.T) {
 	}
 }
 
+func TestPeerConnection_GetStats_RemoteRTPStreamStats(t *testing.T) {
+	offerPC, answerPC, err := newPair()
+	require.NoError(t, err)
+	defer closePairNow(t, offerPC, answerPC)
+
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+	require.NoError(t, err)
+	sender, err := offerPC.AddTrack(track)
+	require.NoError(t, err)
+
+	go func() {
+		for {
+			if _, _, readErr := sender.ReadRTCP(); readErr != nil {
+				return
+			}
+		}
+	}()
+	answerPC.OnTrack(func(track *TrackRemote, receiver *RTPReceiver) {
+		go func() {
+			for {
+				if _, _, readErr := receiver.ReadRTCP(); readErr != nil {
+					return
+				}
+			}
+		}()
+		for {
+			if _, _, readErr := track.ReadRTP(); readErr != nil {
+				return
+			}
+		}
+	})
+
+	require.NoError(t, signalPairForStats(offerPC, answerPC))
+
+	ssrc := sender.GetParameters().Encodings[0].SSRC
+	var outbound OutboundRTPStreamStats
+	var inbound InboundRTPStreamStats
+	var offerReport, answerReport StatsReport
+	require.Eventually(t, func() bool {
+		assert.NoError(t, track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: time.Second / 30}))
+
+		offerReport, answerReport = offerPC.GetStats(), answerPC.GetStats()
+		outbounds := findOutboundRTPStatsBySSRC(offerReport, ssrc)
+		inbounds := findInboundRTPStatsBySSRC(answerReport, ssrc)
+		if len(outbounds) != 1 || len(inbounds) != 1 {
+			return false
+		}
+		outbound, inbound = outbounds[0], inbounds[0]
+
+		return outbound.RemoteID != "" && inbound.RemoteID != ""
+	}, 10*time.Second, 20*time.Millisecond)
+
+	remoteInbound, ok := offerReport[outbound.RemoteID].(RemoteInboundRTPStreamStats)
+	require.True(t, ok)
+	assert.Equal(t, StatsTypeRemoteInboundRTP, remoteInbound.Type)
+	assert.Equal(t, ssrc, remoteInbound.SSRC)
+	assert.Equal(t, outbound.ID, remoteInbound.LocalID)
+	assert.Equal(t, outbound.TransportID, remoteInbound.TransportID)
+	assert.NotZero(t, remoteInbound.PacketsReceived)
+
+	remoteOutbound, ok := answerReport[inbound.RemoteID].(RemoteOutboundRTPStreamStats)
+	require.True(t, ok)
+	assert.Equal(t, StatsTypeRemoteOutboundRTP, remoteOutbound.Type)
+	assert.Equal(t, ssrc, remoteOutbound.SSRC)
+	assert.Equal(t, inbound.ID, remoteOutbound.LocalID)
+	assert.Equal(t, inbound.TransportID, remoteOutbound.TransportID)
+	assert.NotZero(t, remoteOutbound.ReportsSent)
+	assert.NotZero(t, remoteOutbound.PacketsSent)
+}
+
 func TestPeerConnection_GetStats_WhileConnecting(t *testing.T) {
 	offerPC, answerPC, err := newPair()
 	require.NoError(t, err)
