@@ -21,7 +21,39 @@ func profileLevelIDMatches(a, b string) bool {
 		return false
 	}
 
-	return aa[0] == bb[0] && aa[1] == bb[1]
+	return h264Profile(aa) == h264Profile(bb)
+}
+
+// RFC 6184, Table 5 permits different profile_idc/profile-iop combinations
+// to describe the same sub-profile. The level remains independent.
+func h264Profile(profile []byte) uint16 {
+	for _, sub := range []struct {
+		idc, mask, iop byte
+		profile        uint16
+	}{
+		{0x42, 0x4f, 0x40, 0x42e0}, // Constrained Baseline
+		{0x4d, 0x8f, 0x80, 0x42e0},
+		{0x58, 0xcf, 0xc0, 0x42e0},
+		{0x42, 0x4f, 0x00, 0x4200}, // Baseline
+		{0x58, 0xcf, 0x80, 0x4200},
+		{0x4d, 0xaf, 0x00, 0x4d00}, // Main
+		{0x58, 0xcf, 0x00, 0x5800}, // Extended
+		{0x64, 0xff, 0x00, 0x6400}, // High
+		{0x64, 0xff, 0x0c, 0x640c}, // Constrained High
+		{0x6e, 0xff, 0x00, 0x6e00}, // High 10
+		{0x7a, 0xff, 0x00, 0x7a00}, // High 4:2:2
+		{0xf4, 0xff, 0x00, 0xf400}, // High 4:4:4 Predictive
+		{0x6e, 0xff, 0x10, 0x6e10}, // High 10 Intra
+		{0x7a, 0xff, 0x10, 0x7a10}, // High 4:2:2 Intra
+		{0xf4, 0xff, 0x10, 0xf410}, // High 4:4:4 Intra
+		{0x2c, 0xff, 0x10, 0x2c10}, // CAVLC 4:4:4 Intra
+	} {
+		if profile[0] == sub.idc && profile[1]&sub.mask == sub.iop {
+			return sub.profile
+		}
+	}
+
+	return uint16(profile[0])<<8 | uint16(profile[1])
 }
 
 type h264FMTP struct {
