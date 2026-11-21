@@ -14,9 +14,13 @@ import (
 	"time"
 
 	"github.com/pion/interceptor"
+	"github.com/pion/interceptor/pkg/twcc"
+	"github.com/pion/rtcp"
+	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/transport/v5/test"
 	"github.com/pion/webrtc/v5/pkg/media"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_RTPSender_ReplaceTrack(t *testing.T) { //nolint:cyclop
@@ -526,4 +530,129 @@ func Test_RTPSender_SetReadDeadline_Crash(t *testing.T) {
 	assert.Error(t, rtpSender.SetReadDeadline(time.Time{}), errRTPSenderSendNotCalled)
 	assert.NoError(t, stackA.close())
 	assert.NoError(t, stackB.close())
+}
+
+func Test_RTPSender_ReadRTCP_RTXSSRC(t *testing.T) {
+	defer test.TimeOut(30 * time.Second).Stop()
+	defer test.CheckRoutines(t)()
+
+	sender, receiver, wan := createVNetPair(t, &interceptor.Registry{})
+	defer func() {
+		assert.NoError(t, wan.Stop())
+		closePairNow(t, sender, receiver)
+	}()
+
+	codec := RTPCodecCapability{MimeType: MimeTypeVP8}
+	low, err := NewTrackLocalStaticSample(codec, "video", "pion", WithRTPStreamID("low"))
+	require.NoError(t, err)
+	high, err := NewTrackLocalStaticSample(codec, "video", "pion", WithRTPStreamID("high"))
+	require.NoError(t, err)
+	rtpSender, err := sender.AddTrack(low)
+	require.NoError(t, err)
+	require.NoError(t, rtpSender.AddEncoding(high))
+	connected := untilConnectionState(PeerConnectionStateConnected, sender, receiver)
+	require.NoError(t, signalPair(sender, receiver))
+	<-connected
+
+	encodings := rtpSender.GetParameters().Encodings
+	primary, rtx := uint32(encodings[0].SSRC), uint32(encodings[0].RTX.SSRC)
+	require.NotZero(t, rtx)
+
+	// TWCC targets the last packet's SSRC.
+	recorder := twcc.NewRecorder(1234)
+	recorder.Record(primary, 1, 1000)
+	recorder.Record(rtx, 2, 2000)
+	feedback := recorder.BuildFeedbackPacket()
+	require.Len(t, feedback, 1)
+	require.Equal(t, []uint32{rtx}, feedback[0].DestinationSSRC())
+
+	// The report for both SSRCs should arrive once.
+	feedback = append(feedback,
+		&rtcp.ReceiverReport{SSRC: 1234, Reports: []rtcp.ReceptionReport{{SSRC: primary}, {SSRC: rtx}}},
+		&rtcp.PictureLossIndication{SenderSSRC: 1234, MediaSSRC: primary},
+	)
+
+	// Read the high layer first so the low layer's feedback is queued.
+	other := &rtcp.PictureLossIndication{SenderSSRC: 1234, MediaSSRC: uint32(encodings[1].RTX.SSRC)}
+	require.NotZero(t, other.MediaSSRC)
+	require.NoError(t, receiver.WriteRTCP(append(feedback, other)))
+	deadline := time.Now().Add(5 * time.Second)
+	require.NoError(t, rtpSender.SetReadDeadlineSimulcast(deadline, "high"))
+	got, _, err := rtpSender.ReadSimulcastRTCP("high")
+	require.NoError(t, err)
+	require.Equal(t, []rtcp.Packet{other}, got)
+
+	require.NoError(t, rtpSender.SetReadDeadline(deadline))
+	for _, want := range feedback {
+		packets, _, readErr := rtpSender.ReadRTCP()
+		require.NoError(t, readErr)
+		require.Len(t, packets, 1)
+		require.IsType(t, want, packets[0])
+		assert.Equal(t, want.DestinationSSRC(), packets[0].DestinationSSRC())
+	}
+}
+
+func TestRTPSenderRTXFeedbackBeforeAnswer(t *testing.T) {
+	defer test.TimeOut(15 * time.Second).Stop()
+	offerer, answerer, wan := createVNetPair(t, &interceptor.Registry{})
+	defer func() {
+		assert.NoError(t, wan.Stop())
+		closePairNow(t, offerer, answerer)
+	}()
+
+	// A buffer factory can inspect the transport and its senders.
+	offerer.api.settingEngine.BufferFactory = func(_ packetio.BufferPacketType, _ uint32) io.ReadWriteCloser {
+		offerer.dtlsTransport.State()
+		for _, sender := range offerer.GetSenders() {
+			sender.GetParameters()
+		}
+
+		return &rtxTestBuffer{packetio.NewBuffer()}
+	}
+	addVideo := func(id string) *RTPSender {
+		t.Helper()
+		track, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, id, "stream")
+		require.NoError(t, err)
+		sender, err := offerer.AddTrack(track)
+		require.NoError(t, err)
+
+		return sender
+	}
+	first := addVideo("first")
+	connected := untilConnectionState(PeerConnectionStateConnected, offerer, answerer)
+	require.NoError(t, signalPair(offerer, answerer))
+	<-connected
+
+	second := addVideo("second")
+	rtx := uint32(second.GetParameters().Encodings[0].RTX.SSRC)
+	require.NotZero(t, rtx)
+	offer, err := offerer.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, offerer.SetLocalDescription(offer))
+	require.NoError(t, answerer.SetRemoteDescription(offer))
+	answer, err := answerer.CreateAnswer(nil)
+	require.NoError(t, err)
+	require.NoError(t, answerer.SetLocalDescription(answer))
+
+	// Reading the PLI confirms the report arrived before we apply the answer.
+	require.NoError(t, answerer.WriteRTCP([]rtcp.Packet{
+		&rtcp.ReceiverReport{Reports: []rtcp.ReceptionReport{{SSRC: rtx}}},
+		&rtcp.PictureLossIndication{MediaSSRC: uint32(first.GetParameters().Encodings[0].SSRC)},
+	}))
+	require.NoError(t, first.SetReadDeadline(time.Now().Add(time.Second)))
+	_, _, err = first.ReadRTCP()
+	require.NoError(t, err)
+	require.NoError(t, offerer.SetRemoteDescription(answer))
+
+	recorder := twcc.NewRecorder(1234)
+	recorder.Record(rtx, 1, 1000)
+	require.NoError(t, answerer.WriteRTCP(recorder.BuildFeedbackPacket()))
+	require.NoError(t, second.SetReadDeadline(time.Now().Add(time.Second)))
+	for _, want := range []rtcp.Packet{&rtcp.ReceiverReport{}, &rtcp.TransportLayerCC{}} {
+		packets, _, readErr := second.ReadRTCP()
+		require.NoError(t, readErr)
+		require.Len(t, packets, 1)
+		assert.IsType(t, want, packets[0])
+		assert.Equal(t, []uint32{rtx}, packets[0].DestinationSSRC())
+	}
 }

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -70,6 +71,7 @@ type DTLSTransport struct {
 	srtpSession, srtcpSession   atomic.Value
 	srtpEndpoint, srtcpEndpoint *netconn.Conn
 	simulcastStreams            []simulcastStreamPair
+	pendingRTCPAliases          map[*trackStreamFuture]struct{}
 	srtpReady                   chan struct{}
 	srtpWanted                  bool // media was negotiated, guarded by lock
 	srtpCanStart                bool // DTLS is connected, guarded by lock
@@ -81,6 +83,34 @@ type DTLSTransport struct {
 type simulcastStreamPair struct {
 	srtp  *srtp.ReadStreamSRTP
 	srtcp *srtp.ReadStreamSRTCP
+}
+
+// Install pending aliases before SRTCP routes the next datagram.
+type srtcpConn struct {
+	net.Conn
+	transport *DTLSTransport
+}
+
+func (c *srtcpConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err != nil {
+		return n, err
+	}
+
+	t := c.transport
+	t.lock.Lock()
+	pending := t.pendingRTCPAliases
+	t.pendingRTCPAliases = nil
+	t.lock.Unlock()
+
+	// OpenReadStream can call the application's BufferFactory.
+	for stream := range pending {
+		if openErr := stream.open(); openErr != nil && !errors.Is(openErr, io.ErrClosedPipe) {
+			t.log.Warnf("Failed to open RTCP stream for SSRC %d: %v", stream.ssrc, openErr)
+		}
+	}
+
+	return n, nil
 }
 
 type streamsForSSRCResult struct {
@@ -317,16 +347,28 @@ func (t *DTLSTransport) GetRemoteCertificate() []byte {
 	return t.remoteCertificate
 }
 
-// wantSRTP starts the SRTP sessions now, or once DTLS connects. It is called
-// when a negotiation brings media.
+func (t *DTLSTransport) queueRTCPAlias(stream *trackStreamFuture) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	if t.pendingRTCPAliases == nil {
+		t.pendingRTCPAliases = make(map[*trackStreamFuture]struct{})
+	}
+	t.pendingRTCPAliases[stream] = struct{}{}
+}
+
+func (t *DTLSTransport) removePendingRTCPAlias(stream *trackStreamFuture) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	delete(t.pendingRTCPAliases, stream)
+}
+
+// wantSRTP starts SRTP now or when DTLS connects.
 func (t *DTLSTransport) wantSRTP() error {
 	t.lock.Lock()
 	defer t.lock.Unlock()
-	if t.srtpWanted {
-		return nil
-	}
 	t.srtpWanted = true
-	if !t.srtpCanStart {
+	if !t.srtpCanStart || t.srtpSession.Load() != nil {
 		return nil
 	}
 
@@ -404,7 +446,8 @@ func (t *DTLSTransport) startSRTP(connState *dtls.State) error { //nolint:cyclop
 	}
 	srtcpSession, _ := t.getSRTCPSession()
 	if srtcpSession == nil {
-		srtcpSession, err = srtp.NewSessionSRTCP(t.srtcpEndpoint, srtpConfig)
+		conn := &srtcpConn{Conn: t.srtcpEndpoint, transport: t}
+		srtcpSession, err = srtp.NewSessionSRTCP(conn, srtpConfig)
 	} else {
 		err = srtcpSession.UpdateKey(srtpConfig.Keys, srtpConfig.Profile)
 	}
@@ -896,6 +939,7 @@ func (t *DTLSTransport) Stop() error {
 	conn := t.conn
 	simulcastStreams := t.simulcastStreams
 	t.simulcastStreams = nil
+	t.pendingRTCPAliases = nil
 	notify := t.state != DTLSTransportStateClosed
 	t.state = DTLSTransportStateClosed
 	t.lock.Unlock()

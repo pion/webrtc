@@ -305,10 +305,76 @@ func (r *RTPSender) ReplaceTrack(track TrackLocal) error { //nolint:cyclop
 	return nil
 }
 
-// Send Attempts to set the parameters controlling the sending of media.
-func (r *RTPSender) Send(parameters RTPSendParameters) error {
+// Keep queued primary feedback even if the answer declines RTX.
+func (r *RTPSender) prepareStream(encoding *trackEncoding, ssrc, rtx SSRC) *trackStreamFuture {
+	previous := encoding.srtpStream
+	if previous != nil && previous.ssrc == ssrc {
+		if previous.rtxSSRC == rtx {
+			return nil
+		}
+		if rtx == 0 {
+			previous.disableRTX()
+
+			return nil
+		}
+	}
+
+	encoding.srtpStream = &trackStreamFuture{
+		ssrc:      ssrc,
+		rtxSSRC:   rtx,
+		transport: r.transport,
+		ready:     r.transport.srtpReady,
+		stopped:   r.stopCalled,
+		stopErr:   io.ErrClosedPipe,
+	}
+	if rtx != 0 {
+		r.transport.queueRTCPAlias(encoding.srtpStream)
+	}
+
+	return previous
+}
+
+func (r *RTPSender) reserveRTCPAliases() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !r.negotiated || r.hasSent() || r.hasStopped() {
+		return
+	}
+
+	for _, encoding := range r.trackEncodings {
+		if encoding.ssrcRTX != 0 && encoding.srtpStream == nil {
+			r.prepareStream(encoding, encoding.ssrc, encoding.ssrcRTX)
+		}
+	}
+}
+
+func (r *RTPSender) prepareSendStreams(parameters RTPSendParameters) ([]*trackStreamFuture, error) {
+	var unused []*trackStreamFuture
+	hasRTX := false
+	for idx, trackEncoding := range r.trackEncodings {
+		encoding := parameters.Encodings[idx]
+		if old := r.prepareStream(trackEncoding, encoding.SSRC, encoding.RTX.SSRC); old != nil {
+			unused = append(unused, old)
+		}
+		hasRTX = hasRTX || encoding.RTX.SSRC != 0
+	}
+	if hasRTX {
+		return unused, r.transport.wantSRTP()
+	}
+
+	return unused, nil
+}
+
+// Send sets the parameters controlling the sending of media.
+func (r *RTPSender) Send(parameters RTPSendParameters) error {
+	r.mu.Lock()
+	var unused []*trackStreamFuture
+	defer func() {
+		r.mu.Unlock()
+		for _, stream := range unused {
+			_ = stream.Close()
+		}
+	}()
 
 	switch {
 	case r.hasSent():
@@ -320,29 +386,27 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 		return errRTPSenderStopped
 	}
 
-	for idx := range r.trackEncodings {
-		trackEncoding := r.trackEncodings[idx]
-		srtpStream := &trackStreamFuture{
-			ssrc:      parameters.Encodings[idx].SSRC,
-			transport: r.transport,
-			ready:     r.transport.srtpReady,
-			stopped:   r.stopCalled,
-			stopErr:   io.ErrClosedPipe,
-		}
+	unused, err := r.prepareSendStreams(parameters)
+	if err != nil {
+		return err
+	}
+
+	for idx, trackEncoding := range r.trackEncodings {
+		encoding := parameters.Encodings[idx]
+		srtpStream := trackEncoding.srtpStream
 		writeStream := &interceptorToTrackLocalWriter{}
 		rtpParameters := r.api.mediaEngine.getRTPParametersByKind(
 			trackEncoding.track.Kind(),
 			[]RTPTransceiverDirection{RTPTransceiverDirectionSendonly},
 		)
 
-		trackEncoding.srtpStream = srtpStream
-		trackEncoding.ssrc = parameters.Encodings[idx].SSRC
-		trackEncoding.ssrcRTX = parameters.Encodings[idx].RTX.SSRC
-		trackEncoding.ssrcFEC = parameters.Encodings[idx].FEC.SSRC
+		trackEncoding.ssrc = encoding.SSRC
+		trackEncoding.ssrcRTX = encoding.RTX.SSRC
+		trackEncoding.ssrcFEC = encoding.FEC.SSRC
 		trackEncoding.rtcpInterceptor = r.api.interceptor.BindRTCPReader(
 			interceptor.RTCPReaderFunc(
 				func(in []byte, a interceptor.Attributes) (n int, attributes interceptor.Attributes, err error) {
-					n, err = trackEncoding.srtpStream.Read(in)
+					n, err = srtpStream.Read(in)
 
 					return n, a, err
 				},
@@ -351,9 +415,9 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 		trackEncoding.context = &baseTrackLocalContext{
 			id:              r.id,
 			params:          rtpParameters,
-			ssrc:            parameters.Encodings[idx].SSRC,
-			ssrcFEC:         parameters.Encodings[idx].FEC.SSRC,
-			ssrcRTX:         parameters.Encodings[idx].RTX.SSRC,
+			ssrc:            encoding.SSRC,
+			ssrcFEC:         encoding.FEC.SSRC,
+			ssrcRTX:         encoding.RTX.SSRC,
 			writeStream:     writeStream,
 			rtcpInterceptor: trackEncoding.rtcpInterceptor,
 		}
@@ -366,9 +430,9 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 
 		trackEncoding.streamInfo = *createStreamInfo(
 			r.id,
-			parameters.Encodings[idx].SSRC,
-			parameters.Encodings[idx].RTX.SSRC,
-			parameters.Encodings[idx].FEC.SSRC,
+			encoding.SSRC,
+			encoding.RTX.SSRC,
+			encoding.FEC.SSRC,
 			codec.PayloadType,
 			findRTXPayloadType(codec.PayloadType, rtpParameters.Codecs),
 			findFECPayloadType(rtpParameters.Codecs),
@@ -402,19 +466,20 @@ func (r *RTPSender) Stop() error {
 	}
 
 	close(r.stopCalled)
+	sent := r.hasSent()
 	r.mu.Unlock()
 
-	if !r.hasSent() {
-		return nil
-	}
-
-	if err := r.ReplaceTrack(nil); err != nil {
-		return err
+	if sent {
+		if err := r.ReplaceTrack(nil); err != nil {
+			return err
+		}
 	}
 
 	errs := []error{}
 	for _, trackEncoding := range r.trackEncodings {
-		r.api.interceptor.UnbindLocalStream(&trackEncoding.streamInfo)
+		if sent {
+			r.api.interceptor.UnbindLocalStream(&trackEncoding.streamInfo)
+		}
 		if trackEncoding.srtpStream != nil {
 			errs = append(errs, trackEncoding.srtpStream.Close())
 		}
@@ -472,7 +537,7 @@ func (r *RTPSender) SetReadDeadline(t time.Time) error {
 	r.mu.RLock()
 	stream := r.trackEncodings[0].srtpStream
 	r.mu.RUnlock()
-	if stream == nil {
+	if stream == nil || !r.hasSent() {
 		return errRTPSenderSendNotCalled
 	}
 
@@ -488,7 +553,7 @@ func (r *RTPSender) SetReadDeadlineSimulcast(deadline time.Time, rid string) err
 			stream := t.srtpStream
 			r.mu.RUnlock()
 
-			if stream == nil {
+			if stream == nil || !r.hasSent() {
 				return errRTPSenderSendNotCalled
 			}
 
