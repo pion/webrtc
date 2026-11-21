@@ -8,9 +8,11 @@ package webrtc
 import (
 	"context"
 	"io"
+	"net"
 	"testing"
 	"time"
 
+	"github.com/pion/logging"
 	"github.com/pion/rtp"
 	"github.com/pion/srtp/v4"
 	"github.com/stretchr/testify/assert"
@@ -85,4 +87,37 @@ func TestTrackStreamFuture_Close_AlreadyClosed(t *testing.T) {
 
 	err := s.Close()
 	assert.NoError(t, err, "Close on an already-closed trackStreamFuture should return nil")
+}
+
+func TestTrackStreamFuture_OpensPrimaryWhenRTXAliasTaken(t *testing.T) {
+	key, salt := make([]byte, 16), make([]byte, 14)
+	local, remote := net.Pipe()
+	session, err := srtp.NewSessionSRTCP(local, &srtp.Config{
+		Profile: srtp.ProtectionProfileAes128CmHmacSha1_80,
+		Keys: srtp.SessionKeys{
+			LocalMasterKey: key, LocalMasterSalt: salt, RemoteMasterKey: key, RemoteMasterSalt: salt,
+		},
+	})
+	require.NoError(t, err)
+	defer func() {
+		assert.NoError(t, remote.Close())
+		assert.NoError(t, session.Close())
+	}()
+
+	taken, err := session.OpenReadStream(2222)
+	require.NoError(t, err)
+
+	future := &trackStreamFuture{
+		ssrc:      1111,
+		rtxSSRC:   2222,
+		transport: &DTLSTransport{log: logging.NewDefaultLoggerFactory().NewLogger("test")},
+	}
+	stream, err := future.openRTCPReadStream(session)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(1111), stream.GetSSRC())
+	assert.NotSame(t, taken, stream)
+
+	reopened, err := session.OpenReadStream(2222)
+	require.NoError(t, err)
+	assert.Same(t, taken, reopened)
 }
