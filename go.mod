@@ -3,6 +3,7 @@ module github.com/pion/webrtc/v4
 go 1.24.0
 
 require (
+	github.com/pion/bwe v0.1.0
 	github.com/pion/datachannel v1.6.4
 	github.com/pion/dtls/v3 v3.1.16
 	github.com/pion/ice/v4 v4.4.9

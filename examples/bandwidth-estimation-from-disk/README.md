@@ -4,6 +4,11 @@ bandwidth-estimation-from-disk demonstrates how to use Pion's Bandwidth Estimati
 Pion provides multiple Bandwidth Estimators, but they all satisfy one interface. This interface
 emits an int for how much bandwidth is available to send. It is then up to the sender to meet that number.
 
+The estimator only raises its estimate up to 1.5 times the bitrate that actually reached the receiver.
+A quality level that sends less than that can't reveal whether there is room for the next level.
+While a higher level is available, the example therefore sends RTP padding to fill the gap between
+the current level's bitrate and the estimate, up to the bitrate of the next level. This is called probing.
+
 ## Instructions
 ### Create IVF files named `high.ivf` `med.ivf` and `low.ivf`
 ```
