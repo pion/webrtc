@@ -13,14 +13,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/pion/bwe/gcc"
 	"github.com/pion/format/ivfreader"
 	"github.com/pion/interceptor"
-	"github.com/pion/interceptor/pkg/cc"
-	"github.com/pion/interceptor/pkg/gcc"
+	"github.com/pion/interceptor/pkg/pacing"
+	"github.com/pion/interceptor/pkg/rtpfb"
 	"github.com/pion/webrtc/v5"
 	"github.com/pion/webrtc/v5/pkg/media"
 )
@@ -34,6 +37,17 @@ const (
 
 	highFile    = "high.ivf"
 	highBitrate = 2_500_000
+
+	minBitrate = 100_000
+	maxBitrate = 5_000_000
+
+	// pacingFactor lets the pacer send faster than the target bitrate, so that
+	// short bursts (e.g. key frames) don't build up a long queue in the pacer.
+	pacingFactor = 1.5
+
+	// paddingPacketSize is the number of padding bytes in each packet created by
+	// TrackLocalStaticSample.GeneratePadding.
+	paddingPacketSize = 255
 
 	ivfHeaderSize = 32
 )
@@ -62,27 +76,32 @@ func main() { //nolint:gocognit,cyclop,maintidx
 		panic(err)
 	}
 
-	// Create a Congestion Controller. This analyzes inbound and outbound data and provides
-	// suggestions on how much we should be sending.
+	// Create the RTP feedback interceptor. It records every outgoing RTP packet and
+	// matches it against incoming congestion control feedback (TWCC or RFC 8888 CCFB).
+	// For every feedback packet it attaches an rtpfb.Report to the RTCP attributes,
+	// which we read below and feed into the bandwidth estimator.
 	//
-	// Passing `nil` means we use the default Estimation Algorithm which is Google Congestion Control.
-	// You can use the other ones that Pion provides, or write your own!
-	congestionController, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
-		return gcc.NewSendSideBWE(gcc.SendSideBWEInitialBitrate(lowBitrate))
-	})
+	// It must be registered before the TWCC header extension interceptor, so that the
+	// header extension is already set when outgoing packets reach it.
+	rtpfbInterceptor, err := rtpfb.NewInterceptor()
 	if err != nil {
 		panic(err)
 	}
+	interceptorRegistry.Add(rtpfbInterceptor)
 
-	estimatorChan := make(chan cc.BandwidthEstimator, 1)
-	congestionController.OnNewPeerConnection(func(id string, estimator cc.BandwidthEstimator) { //nolint: revive
-		estimatorChan <- estimator
-	})
-
-	interceptorRegistry.Add(congestionController)
 	if err = webrtc.ConfigureTWCCHeaderExtensionSender(mediaEngine, interceptorRegistry); err != nil {
 		panic(err)
 	}
+
+	// Create a pacer. It queues outgoing RTP packets and releases them at the
+	// pacing rate instead of sending each video frame as a single burst. The rate
+	// is updated from the bandwidth estimate below.
+	//
+	// It is registered after rtpfb and the TWCC header extension, so that transport
+	// sequence numbers and departure times are taken when packets leave the pacer,
+	// and before the default interceptors, so that NACK retransmissions are paced too.
+	pacer := pacing.NewInterceptor(pacing.InitialRate(int(lowBitrate * pacingFactor)))
+	interceptorRegistry.Add(pacer)
 
 	if err = webrtc.RegisterDefaultInterceptors(mediaEngine, interceptorRegistry); err != nil {
 		panic(err)
@@ -107,8 +126,18 @@ func main() { //nolint:gocognit,cyclop,maintidx
 		}
 	}()
 
-	// Wait until our Bandwidth Estimator has been created
-	estimator := <-estimatorChan
+	// Create a Google Congestion Control (GCC) bandwidth estimator. It turns the
+	// feedback reports produced by the rtpfb interceptor into a target bitrate.
+	estimator, err := gcc.NewSendSideController(lowBitrate, minBitrate, maxBitrate)
+	if err != nil {
+		panic(err)
+	}
+
+	// The estimator must not be used concurrently, so it is only accessed by the
+	// RTCP reading goroutine below. The latest target bitrate is shared with the
+	// sending loop through an atomic.
+	var estimatedBitrate atomic.Int64
+	estimatedBitrate.Store(int64(estimator.TargetRate()))
 
 	// Create a video track
 	videoTrack, err := webrtc.NewTrackLocalStaticSample(
@@ -125,13 +154,45 @@ func main() { //nolint:gocognit,cyclop,maintidx
 
 	// Read incoming RTCP packets
 	// Before these packets are returned they are processed by interceptors. For things
-	// like NACK this needs to be called.
+	// like NACK this needs to be called. The rtpfb interceptor attaches a Report to the
+	// attributes of every congestion control feedback packet, which we pass on to the
+	// bandwidth estimator.
 	go func() {
 		rtcpBuf := make([]byte, 1500)
 		for {
-			if _, _, rtcpErr := rtpSender.Read(rtcpBuf); rtcpErr != nil {
+			_, attr, rtcpErr := rtpSender.Read(rtcpBuf)
+			if rtcpErr != nil {
 				return
 			}
+
+			report, ok := attr.Get(rtpfb.CCFBAttributesKey).(rtpfb.Report)
+			if !ok {
+				continue
+			}
+
+			acked, lost := 0, 0
+			for _, packetReport := range report.PacketReports {
+				if packetReport.Arrived {
+					acked++
+					estimator.OnAck(
+						packetReport.SequenceNumber,
+						packetReport.Size,
+						packetReport.Departure,
+						packetReport.Arrival,
+					)
+				} else {
+					lost++
+					estimator.OnLoss()
+				}
+			}
+			target := estimator.OnFeedback(report.Arrival, report.RTT)
+			estimatedBitrate.Store(int64(target))
+			pacer.SetRate(peerConnection.ID(), int(float64(target)*pacingFactor))
+
+			fmt.Printf(
+				"BWE update: target=%.3f Mbit/s, rtt=%v, acked=%d, lost=%d\n",
+				float64(target)/1_000_000, report.RTT, acked, lost,
+			)
 		}
 	}()
 
@@ -195,13 +256,15 @@ func main() { //nolint:gocognit,cyclop,maintidx
 	// It is important to use a time.Ticker instead of time.Sleep because
 	// * avoids accumulating skew, just calling time.Sleep didn't compensate for the time spent parsing the data
 	// * works around latency issues with Sleep (see https://github.com/golang/go/issues/44343)
-	ticker := time.NewTicker(
-		time.Millisecond * time.Duration((float32(header.TimebaseNumerator)/float32(header.TimebaseDenominator))*1000),
+	tickInterval := time.Millisecond * time.Duration(
+		(float32(header.TimebaseNumerator)/float32(header.TimebaseDenominator))*1000,
 	)
+	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 	frame := []byte{}
 	frameHeader := &ivfreader.IVFFrameHeader{}
 	currentTimestamp := uint64(0)
+	probe := &prober{}
 
 	switchQualityLevel := func(newQualityLevel int) {
 		fmt.Printf(
@@ -222,7 +285,7 @@ func main() { //nolint:gocognit,cyclop,maintidx
 	}
 
 	for ; true; <-ticker.C {
-		targetBitrate := estimator.GetTargetBitrate()
+		targetBitrate := int(estimatedBitrate.Load())
 		switch {
 		// If current quality level is below target bitrate drop to level below
 		case currentQuality != 0 && targetBitrate < qualityLevels[currentQuality].bitrate:
@@ -248,11 +311,82 @@ func main() { //nolint:gocognit,cyclop,maintidx
 			if err = videoTrack.WriteSample(media.Sample{Data: frame, Duration: time.Second}); err != nil {
 				panic(err)
 			}
+
+			// Probe for the next quality level by filling the gap between the
+			// current level and the target bitrate with padding. GeneratePadding is
+			// called from the same goroutine as WriteSample because both use the
+			// track's packetizer.
+			nextBitrate := 0
+			if currentQuality+1 < len(qualityLevels) {
+				nextBitrate = qualityLevels[currentQuality+1].bitrate
+			}
+			packets := probe.paddingPackets(targetBitrate, qualityLevels[currentQuality].bitrate, nextBitrate, tickInterval)
+			if packets > 0 {
+				if err = videoTrack.GeneratePadding(packets); err != nil {
+					panic(err)
+				}
+			}
 		// Error besides io.EOF that we dont know how to handle
 		default:
 			panic(err)
 		}
 	}
+}
+
+// prober decides how much padding to send to probe for the next quality level.
+//
+// The bandwidth estimator only increases its estimate up to 1.5 times the
+// rate that was actually delivered. When the current quality level sends less
+// than that, the estimate can never grow past the next quality level. To
+// avoid this, we send padding to fill the gap between the media bitrate and
+// the target bitrate, capped at the bitrate of the next quality level.
+type prober struct {
+	// carry holds the padding bytes that were not sent in the previous
+	// interval because they didn't fill a complete padding packet.
+	carry float64
+
+	// loggedRate is the padding rate that was last printed.
+	loggedRate int
+}
+
+// paddingPackets returns the number of padding packets to send in the next
+// interval. nextBitrate is zero if there is no higher quality level.
+func (p *prober) paddingPackets(targetBitrate, mediaBitrate, nextBitrate int, interval time.Duration) uint32 {
+	paddingRate := 0
+	if nextBitrate > 0 {
+		paddingRate = max(0, min(targetBitrate, nextBitrate)-mediaBitrate)
+	}
+	p.logRate(paddingRate)
+
+	if paddingRate == 0 {
+		p.carry = 0
+
+		return 0
+	}
+
+	p.carry += float64(paddingRate) * interval.Seconds() / 8
+	packets := uint32(p.carry / paddingPacketSize)
+	p.carry -= float64(packets) * paddingPacketSize
+
+	return packets
+}
+
+// logRate prints the padding rate when probing starts, stops, or the rate
+// changed by more than 10% since it was last printed.
+func (p *prober) logRate(paddingRate int) {
+	switch {
+	case paddingRate == p.loggedRate:
+		return
+	case paddingRate == 0:
+		fmt.Println("Probing stopped")
+	case p.loggedRate == 0:
+		fmt.Printf("Probing started: padding=%.3f Mbit/s\n", float64(paddingRate)/1_000_000)
+	case math.Abs(float64(paddingRate-p.loggedRate)) <= 0.1*float64(p.loggedRate):
+		return
+	default:
+		fmt.Printf("Probing: padding=%.3f Mbit/s\n", float64(paddingRate)/1_000_000)
+	}
+	p.loggedRate = paddingRate
 }
 
 func setReaderFile(filename string) func(_ int64) io.Reader {

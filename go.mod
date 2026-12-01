@@ -3,6 +3,7 @@ module github.com/pion/webrtc/v5
 go 1.24.0
 
 require (
+	github.com/pion/bwe v0.0.1
 	github.com/pion/datachannel v1.6.4
 	github.com/pion/dtls/v4 v4.0.1
 	github.com/pion/format v0.0.1
@@ -34,3 +35,7 @@ require (
 	golang.org/x/sys v0.41.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 )
+
+replace github.com/pion/interceptor => github.com/pion/interceptor v0.1.52-0.20261130141456-3919e76c83a0
+
+replace github.com/pion/bwe v0.0.1 => github.com/pion/bwe v0.0.0-20261130141513-51d5c2d0b311
