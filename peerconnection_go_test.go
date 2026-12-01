@@ -1016,32 +1016,24 @@ func TestICERestart(t *testing.T) {
 	firstOfferCandidates := extractCandidates(offerPC.LocalDescription().SDP)
 	firstAnswerCandidates := extractCandidates(answerPC.LocalDescription().SDP)
 
-	// Use Trickle ICE for ICE Restart
-	offerPC.OnICECandidate(func(c *ICECandidate) {
-		if c != nil {
-			assert.NoError(t, answerPC.AddICECandidate(c.ToJSON()))
-		}
-	})
-
-	answerPC.OnICECandidate(func(c *ICECandidate) {
-		if c != nil {
-			assert.NoError(t, offerPC.AddICECandidate(c.ToJSON()))
-		}
-	})
-
-	// Re-signal with ICE Restart, block until ICEConnectionStateConnected
+	// Re-signal with ICE Restart, block until ICEConnectionStateConnected.
+	// Not trickled since restart gathers before the peer knows the new ufrag.
 	connectedWaitGroup.Add(2)
 	offer, err := offerPC.CreateOffer(&OfferOptions{ICERestart: true})
 	assert.NoError(t, err)
 
+	offerGatheringComplete := GatheringCompletePromise(offerPC)
 	assert.NoError(t, offerPC.SetLocalDescription(offer))
-	assert.NoError(t, answerPC.SetRemoteDescription(offer))
+	<-offerGatheringComplete
+	assert.NoError(t, answerPC.SetRemoteDescription(*offerPC.LocalDescription()))
 
 	answer, err := answerPC.CreateAnswer(nil)
 	assert.NoError(t, err)
 
+	answerGatheringComplete := GatheringCompletePromise(answerPC)
 	assert.NoError(t, answerPC.SetLocalDescription(answer))
-	assert.NoError(t, offerPC.SetRemoteDescription(answer))
+	<-answerGatheringComplete
+	assert.NoError(t, offerPC.SetRemoteDescription(*answerPC.LocalDescription()))
 
 	// Block until we have connected again
 	connectedWaitGroup.Wait()
@@ -3421,11 +3413,8 @@ func TestCryptexRequiredDoesNotFailForDataOnlyOffer(t *testing.T) {
 }
 
 func TestCryptexRequiredDataOnlyOfferAcceptsNonCryptexAnswer(t *testing.T) {
-	// Equivalent of libwebrtc's CryptexRequiredDatachannelOnly test: a Require-policy offerer with
-	// only a data channel (no RTP media) must still accept an answer that omits Cryptex entirely,
-	// since Require only applies to negotiated RTP m-lines and there are none. There must be no
-	// speculative Cryptex mode selection just because the offer/answer exchange had no active RTP
-	// media -- a data-only exchange should behave the same as if Cryptex were plainly disabled.
+	// A data-only answer can omit Cryptex. The transport keeps its required
+	// mode for RTP streams that may be negotiated later.
 
 	pcOffer, err := NewPeerConnection(Configuration{RTPHeaderEncryptionPolicy: RTPHeaderEncryptionPolicyRequire})
 	require.NoError(t, err)
@@ -3468,8 +3457,8 @@ func TestCryptexRequiredDataOnlyOfferAcceptsNonCryptexAnswer(t *testing.T) {
 
 	waitForDTLSConnected(t, pcOffer)
 	waitForDTLSConnected(t, pcAnswer)
-	assert.Equal(t, srtp.CryptexModeDisabled, pcOffer.dtlsTransport.getLocalCryptexMode())
-	assert.Equal(t, srtp.CryptexModeDisabled, pcOffer.dtlsTransport.getRemoteCryptexMode())
+	assert.Equal(t, srtp.CryptexModeRequired, pcOffer.dtlsTransport.getLocalCryptexMode())
+	assert.Equal(t, srtp.CryptexModeRequired, pcOffer.dtlsTransport.getRemoteCryptexMode())
 }
 
 func TestCryptexIsStillOfferedDuringRenegotiationIfNotNegotiatedInitially(t *testing.T) {
@@ -3685,7 +3674,7 @@ func TestCryptexRejectedAnswerPreservesSignalingState(t *testing.T) {
 	require.False(t, hasCryptexForSession(t, answer.SDP))
 
 	require.Equal(t, SignalingStateHaveLocalOffer, pcOffer.SignalingState())
-	pendingBefore := pcOffer.PendingLocalDescription()
+	pendingBefore := pcOffer.pendingLocalDescription
 	require.NotNil(t, pendingBefore)
 
 	err = pcOffer.SetRemoteDescription(answer)
@@ -3695,8 +3684,7 @@ func TestCryptexRejectedAnswerPreservesSignalingState(t *testing.T) {
 	assert.Equal(t, SignalingStateHaveLocalOffer, pcOffer.SignalingState())
 	assert.Nil(t, pcOffer.CurrentRemoteDescription())
 	assert.Nil(t, pcOffer.PendingRemoteDescription())
-	require.NotNil(t, pcOffer.PendingLocalDescription())
-	assert.Equal(t, pendingBefore.SDP, pcOffer.PendingLocalDescription().SDP)
+	assert.Equal(t, pendingBefore, pcOffer.pendingLocalDescription)
 
 	// A corrected answer (with Cryptex added) must still be accepted, proving the connection did
 	// not get stuck in an unrecoverable signaling state.

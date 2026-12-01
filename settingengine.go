@@ -88,6 +88,7 @@ type SettingEngine struct {
 		maxReceiveBufferSize uint32
 		enableZeroChecksum   bool
 		rtoMax               time.Duration
+		rtoMin               time.Duration
 		maxMessageSize       uint32
 		minCwnd              uint32
 		fastRtxWnd           uint32
@@ -405,6 +406,8 @@ func (e *SettingEngine) SetIncludeLoopbackCandidate(include bool) {
 // DTLSRolePassive:
 //
 //	Act as DTLS Server, wait for ClientHello
+//
+// Offers that require the opposite local role are rejected.
 func (e *SettingEngine) SetAnsweringDTLSRole(role DTLSRole) error {
 	if role != DTLSRoleClient && role != DTLSRoleServer {
 		return errSettingEngineSetAnsweringDTLSRole
@@ -584,6 +587,7 @@ func (e *SettingEngine) SetDTLSExtendedMasterSecret(extendedMasterSecret dtls.Ex
 }
 
 // SetDTLSClientAuth sets the client auth type for DTLS.
+// WebRTC requires a peer certificate even when DTLS client auth is optional.
 func (e *SettingEngine) SetDTLSClientAuth(clientAuth dtls.ClientAuthType) {
 	e.dtls.clientAuth = &clientAuth
 }
@@ -673,6 +677,16 @@ func (e *SettingEngine) SetDTLSSupportedProtocols(protocols ...string) {
 // Leave this 0 for the default timeout.
 func (e *SettingEngine) SetSCTPRTOMax(rtoMax time.Duration) {
 	e.sctp.rtoMax = rtoMax
+}
+
+// SetSCTPRTOMin sets the minimum retransmission timeout.
+// Leave this 0 for the default timeout (1 second, as RFC 9260 recommends).
+// A lower value recovers sooner from a lost packet that fast retransmission
+// does not catch, such as the last one of a burst. It should stay above the
+// round trip plus the peer's delayed acknowledgement (200 ms), or packets that
+// were not lost are retransmitted.
+func (e *SettingEngine) SetSCTPRTOMin(rtoMin time.Duration) {
+	e.sctp.rtoMin = rtoMin
 }
 
 // SetSCTPMinCwnd sets the minimum congestion window size. The congestion window
