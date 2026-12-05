@@ -6,6 +6,10 @@
 package webrtc
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,7 +56,7 @@ type statSample struct {
 	json  string
 }
 
-func getStatsSamples() []statSample { //nolint:cyclop,maintidx
+func getStatsSamples() []statSample { //nolint:cyclop
 	codecStats := CodecStats{
 		Timestamp:      1688978831527.718,
 		Type:           StatsTypeCodec,
@@ -164,7 +168,6 @@ func getStatsSamples() []statSample { //nolint:cyclop,maintidx
 	outboundRTPStreamStats := OutboundRTPStreamStats{
 		Mid:                      "1",
 		Rid:                      "hi",
-		MediaSourceID:            "SA5",
 		Timestamp:                1688978831527.718,
 		Type:                     StatsTypeOutboundRTP,
 		ID:                       "OT01A2184088143",
@@ -214,7 +217,6 @@ func getStatsSamples() []statSample { //nolint:cyclop,maintidx
 {
   "mid": "1",
   "rid": "hi",
-  "mediaSourceId": "SA5",
   "timestamp": 1688978831527.718,
   "type": "outbound-rtp",
   "id": "OT01A2184088143",
@@ -489,7 +491,6 @@ func getStatsSamples() []statSample { //nolint:cyclop,maintidx
 		PacketsReceived:         8,
 		BytesSent:               6517,
 		BytesReceived:           1159,
-		RTCPTransportStatsID:    "T01",
 		ICERole:                 ICERoleControlling,
 		DTLSState:               DTLSTransportStateConnected,
 		ICEState:                ICETransportStateConnected,
@@ -512,7 +513,6 @@ func getStatsSamples() []statSample { //nolint:cyclop,maintidx
   "packetsReceived": 8,
   "bytesSent": 6517,
   "bytesReceived": 1159,
-  "rtcpTransportStatsId": "T01",
   "iceRole": "controlling",
   "dtlsState": "connected",
   "iceState": "connected",
@@ -848,16 +848,6 @@ func getDataChannelStats(t *testing.T, report StatsReport, dc *DataChannel) Data
 	return stats
 }
 
-func getCodecStats(t *testing.T, report StatsReport, c *RTPCodecParameters) CodecStats {
-	t.Helper()
-
-	stats, ok := report.GetCodecStats(c)
-	assert.True(t, ok)
-	assert.Equal(t, stats.Type, StatsTypeCodec)
-
-	return stats
-}
-
 func getTransportStats(t *testing.T, report StatsReport, transport *DTLSTransport) TransportStats {
 	t.Helper()
 
@@ -880,12 +870,30 @@ func getSctpTransportStats(t *testing.T, report StatsReport) SCTPTransportStats 
 	return transportStats
 }
 
+func assertRemoteCertificateStats(
+	t *testing.T,
+	report StatsReport, transportStats TransportStats,
+	peerReport StatsReport, peerTransportStats TransportStats,
+) {
+	t.Helper()
+
+	remote, ok := report[transportStats.RemoteCertificateID].(CertificateStats)
+	require.True(t, ok)
+	peerLocal, ok := peerReport[peerTransportStats.LocalCertificateID].(CertificateStats)
+	require.True(t, ok)
+	assert.Equal(t, peerLocal.Fingerprint, remote.Fingerprint)
+	assert.Equal(t, peerLocal.Base64Certificate, remote.Base64Certificate)
+	assert.Empty(t, remote.IssuerCertificateID)
+}
+
 func getCertificateStats(t *testing.T, report StatsReport, certificate *Certificate) CertificateStats {
 	t.Helper()
 
 	certificateStats, ok := report.GetCertificateStats(certificate)
 	assert.True(t, ok)
 	assert.Equal(t, certificateStats.Type, StatsTypeCertificate)
+	assert.Equal(t, base64.StdEncoding.EncodeToString(certificate.x509Cert.Raw), certificateStats.Base64Certificate)
+	assert.Empty(t, certificateStats.IssuerCertificateID)
 
 	return certificateStats
 }
@@ -980,6 +988,11 @@ func assertInboundRTPStats(t *testing.T, report StatsReport, pc *PeerConnection)
 				assert.NotEmpty(t, inboundStats.Kind)
 				transportStats := getTransportStats(t, report, receiver.Transport())
 				assert.Equal(t, transportStats.ID, inboundStats.TransportID)
+				codecStats, ok := report[inboundStats.CodecID].(CodecStats)
+				require.True(t, ok)
+				assert.Equal(t, tr.Codec().MimeType, codecStats.MimeType)
+				assert.Equal(t, tr.Codec().PayloadType, codecStats.PayloadType)
+				assert.Equal(t, transportStats.ID, codecStats.TransportID)
 				assert.Greater(t, inboundStats.PacketsReceived, uint64(0))
 				assert.GreaterOrEqual(t, inboundStats.PacketsLost, int64(0))
 				assert.Greater(t, inboundStats.BytesReceived, uint64(0))
@@ -1008,6 +1021,10 @@ func assertOutboundRTPStats(t *testing.T, report StatsReport, pc *PeerConnection
 		assert.Equal(t, "video", outboundStats.Kind)
 		transportStats := getTransportStats(t, report, sender.Transport())
 		assert.Equal(t, transportStats.ID, outboundStats.TransportID)
+		codecStats, ok := report[outboundStats.CodecID].(CodecStats)
+		require.True(t, ok)
+		assert.Equal(t, MimeTypeVP8, codecStats.MimeType)
+		assert.Equal(t, transportStats.ID, codecStats.TransportID)
 		assert.Greater(t, outboundStats.PacketsSent, uint64(0))
 		assert.Greater(t, outboundStats.BytesSent, uint64(0))
 		assert.Greater(t, outboundStats.HeaderBytesSent, uint64(0))
@@ -1083,17 +1100,11 @@ func TestStatsConvertState(t *testing.T) {
 	s, err := toStatsICECandidatePairState(ice.CandidatePairState(42))
 
 	assert.Error(t, err)
-	assert.Equal(t,
-		StatsICECandidatePairState("Unknown"),
-		s)
+	assert.Equal(t, StatsICECandidatePairState("Unknown"), s)
 	for i, testCase := range testCases {
 		s, err := toStatsICECandidatePairState(testCase.ice)
 		assert.NoError(t, err)
-		assert.Equal(t,
-			testCase.stats,
-			s,
-			"testCase: %d %v", i, testCase,
-		)
+		assert.Equal(t, testCase.stats, s, "testCase: %d %v", i, testCase)
 	}
 }
 
@@ -1218,13 +1229,7 @@ func TestPeerConnection_GetStats(t *testing.T) { //nolint:cyclop // involves mul
 	assert.NoError(t, track1.WriteSample(sample))
 
 	// Wait until the remote track has read one RTP packet (avoids racing GetStats with TrackRemote initialization).
-	assert.Eventually(
-		t,
-		gotFirstPacket.Load,
-		2*time.Second,
-		10*time.Millisecond,
-		"Expected to read an RTP packet",
-	)
+	assert.Eventually(t, gotFirstPacket.Load, 2*time.Second, 10*time.Millisecond, "Expected to read an RTP packet")
 
 	// Get fresh stats after sending the sample
 	reportPCAnswer = answerPC.GetStats()
@@ -1234,21 +1239,22 @@ func TestPeerConnection_GetStats(t *testing.T) { //nolint:cyclop // involves mul
 	reportPCOffer = offerPC.GetStats()
 	assertOutboundRTPStats(t, reportPCOffer, offerPC)
 	assert.NoError(t, err)
-	for i := range offerPC.api.mediaEngine.videoCodecs {
-		codecStat := getCodecStats(t, reportPCOffer, &(offerPC.api.mediaEngine.videoCodecs[i]))
-		assert.NotEmpty(t, codecStat)
-	}
-	for i := range offerPC.api.mediaEngine.audioCodecs {
-		codecStat := getCodecStats(t, reportPCOffer, &(offerPC.api.mediaEngine.audioCodecs[i]))
-		assert.NotEmpty(t, codecStat)
+	for _, report := range []StatsReport{reportPCOffer, reportPCAnswer} {
+		codecs := 0
+		for _, s := range report {
+			if _, ok := s.(CodecStats); ok {
+				codecs++
+			}
+		}
+		assert.Equal(t, 1, codecs)
 	}
 
 	// Close answer DC now
-	dcClosed, offerDCClosed := eventCountdown(1)
+	dcClosed, bothDCsClosed := eventCountdown(2)
 	offerDC.OnClose(dcClosed)
+	answerDC.OnClose(dcClosed)
 	assert.NoError(t, answerDC.Close())
-	waitWithTimeout(t, "the offer data channel to close", offerDCClosed)
-	time.Sleep(10 * time.Millisecond)
+	waitWithTimeout(t, "both data channels to close", bothDCsClosed)
 
 	reportPCOffer = offerPC.GetStats()
 	reportPCAnswer = answerPC.GetStats()
@@ -1273,6 +1279,10 @@ func TestPeerConnection_GetStats(t *testing.T) { //nolint:cyclop // involves mul
 	offerTransportStats := getTransportStats(t, reportPCOffer, offerPC.dtlsTransport)
 	assert.GreaterOrEqual(t, offerTransportStats.BytesSent, answerTransportStats.BytesReceived)
 	assert.GreaterOrEqual(t, answerTransportStats.BytesSent, offerTransportStats.BytesReceived)
+	assert.Contains(t, reportPCOffer, offerTransportStats.SelectedCandidatePairID)
+	assert.Contains(t, reportPCAnswer, answerTransportStats.SelectedCandidatePairID)
+	assertRemoteCertificateStats(t, reportPCOffer, offerTransportStats, reportPCAnswer, answerTransportStats)
+	assertRemoteCertificateStats(t, reportPCAnswer, answerTransportStats, reportPCOffer, offerTransportStats)
 
 	answerSCTPTransportStats := getSctpTransportStats(t, reportPCAnswer)
 	offerSCTPTransportStats := getSctpTransportStats(t, reportPCOffer)
@@ -1284,6 +1294,62 @@ func TestPeerConnection_GetStats(t *testing.T) { //nolint:cyclop // involves mul
 	for i := range certificates {
 		assert.NotEmpty(t, getCertificateStats(t, reportPCOffer, &certificates[i]))
 	}
+}
+
+func TestPeerConnection_GetStats_OnlyUsedCertificate(t *testing.T) {
+	var certificates []Certificate
+	for range 2 {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		certificate, err := GenerateCertificate(key)
+		require.NoError(t, err)
+		certificates = append(certificates, *certificate)
+	}
+
+	offerPC, err := NewPeerConnection(Configuration{Certificates: certificates})
+	require.NoError(t, err)
+	answerPC, err := NewPeerConnection(Configuration{})
+	require.NoError(t, err)
+	defer closePairNow(t, offerPC, answerPC)
+
+	report := offerPC.GetStats()
+	transportStats := getTransportStats(t, report, offerPC.dtlsTransport)
+	assert.Empty(t, transportStats.LocalCertificateID)
+	assert.Empty(t, transportStats.RemoteCertificateID)
+	_, ok := report.GetCertificateStats(&certificates[0])
+	assert.False(t, ok)
+
+	_, err = offerPC.CreateDataChannel("data", nil)
+	require.NoError(t, err)
+	offer, err := offerPC.CreateOffer(nil)
+	require.NoError(t, err)
+	offerGatheringComplete := GatheringCompletePromise(offerPC)
+	require.NoError(t, offerPC.SetLocalDescription(offer))
+
+	report = offerPC.GetStats()
+	transportStats = getTransportStats(t, report, offerPC.dtlsTransport)
+	assert.Equal(t, getCertificateStats(t, report, &certificates[0]).ID, transportStats.LocalCertificateID)
+	assert.Empty(t, transportStats.RemoteCertificateID)
+	_, ok = report.GetCertificateStats(&certificates[1])
+	assert.False(t, ok)
+
+	connected := untilConnectionState(PeerConnectionStateConnected, offerPC, answerPC)
+	<-offerGatheringComplete
+	require.NoError(t, answerPC.SetRemoteDescription(*offerPC.LocalDescription()))
+	answer, err := answerPC.CreateAnswer(nil)
+	require.NoError(t, err)
+	answerGatheringComplete := GatheringCompletePromise(answerPC)
+	require.NoError(t, answerPC.SetLocalDescription(answer))
+	<-answerGatheringComplete
+	require.NoError(t, offerPC.SetRemoteDescription(*answerPC.LocalDescription()))
+	<-connected
+
+	report = offerPC.GetStats()
+	transportStats = getTransportStats(t, report, offerPC.dtlsTransport)
+	assert.Equal(t, getCertificateStats(t, report, &certificates[0]).ID, transportStats.LocalCertificateID)
+	assert.NotEmpty(t, transportStats.RemoteCertificateID)
+	_, ok = report.GetCertificateStats(&certificates[1])
+	assert.False(t, ok)
 }
 
 func TestPeerConnection_GetStats_Closed(t *testing.T) {
@@ -1338,12 +1404,7 @@ func TestUnmarshalStatsJSON_SCTPTransport(t *testing.T) {
 	assert.EqualValues(t, 1200, st.MTU)
 	assert.EqualValues(t, 7, st.UNACKData)
 	require.NotNil(t, st.Metadata)
-	assert.Equal(t, &SCTPTransportMetadata{
-		MessageInterleavingEnabled:   true,
-		PartialReliabilityMode:       SCTPTransportPartialReliabilityModeIForwardTSN,
-		ZeroChecksumSendingEnabled:   true,
-		ZeroChecksumReceivingEnabled: true,
-	}, st.Metadata)
+	assert.Equal(t, &SCTPTransportMetadata{MessageInterleavingEnabled: true, PartialReliabilityMode: SCTPTransportPartialReliabilityModeIForwardTSN, ZeroChecksumSendingEnabled: true, ZeroChecksumReceivingEnabled: true}, st.Metadata)
 	assert.EqualValues(t, 12345, st.BytesSent)
 	assert.EqualValues(t, 67890, st.BytesReceived)
 }
@@ -1595,12 +1656,7 @@ func TestUnmarshalSCTPTransportStats_Success(t *testing.T) {
 	assert.Equal(t, uint32(1200), got.MTU)
 	assert.Equal(t, uint32(3), got.UNACKData)
 	require.NotNil(t, got.Metadata)
-	assert.Equal(t, &SCTPTransportMetadata{
-		MessageInterleavingEnabled:   true,
-		PartialReliabilityMode:       SCTPTransportPartialReliabilityModeIForwardTSN,
-		ZeroChecksumSendingEnabled:   true,
-		ZeroChecksumReceivingEnabled: true,
-	}, got.Metadata)
+	assert.Equal(t, &SCTPTransportMetadata{MessageInterleavingEnabled: true, PartialReliabilityMode: SCTPTransportPartialReliabilityModeIForwardTSN, ZeroChecksumSendingEnabled: true, ZeroChecksumReceivingEnabled: true}, got.Metadata)
 	assert.Equal(t, uint64(1000), got.BytesSent)
 	assert.Equal(t, uint64(2000), got.BytesReceived)
 }
@@ -1801,8 +1857,21 @@ func TestStatsReport_GetICECandidatePairStats_Success(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+func newTestCertificate(t *testing.T) (*Certificate, string) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	cert, err := GenerateCertificate(key)
+	require.NoError(t, err)
+	stats, err := newCertificateStats(cert.x509Cert)
+	require.NoError(t, err)
+
+	return cert, stats.ID
+}
+
 func TestStatsReport_GetCertificateStats_MissingEntry(t *testing.T) {
-	cert := &Certificate{statsID: "CERT1"}
+	cert, _ := newTestCertificate(t)
 	r := StatsReport{}
 
 	got, ok := r.GetCertificateStats(cert)
@@ -1812,10 +1881,10 @@ func TestStatsReport_GetCertificateStats_MissingEntry(t *testing.T) {
 }
 
 func TestStatsReport_GetCertificateStats_WrongType(t *testing.T) {
-	cert := &Certificate{statsID: "CERT2"}
+	cert, statsID := newTestCertificate(t)
 
 	r := StatsReport{
-		"CERT2": PeerConnectionStats{ID: "not-certificate"},
+		statsID: PeerConnectionStats{ID: "not-certificate"},
 	}
 
 	got, ok := r.GetCertificateStats(cert)
@@ -1825,8 +1894,7 @@ func TestStatsReport_GetCertificateStats_WrongType(t *testing.T) {
 }
 
 func TestStatsReport_GetCertificateStats_Success(t *testing.T) {
-	statsID := "CERT3"
-	cert := &Certificate{statsID: statsID}
+	cert, statsID := newTestCertificate(t)
 
 	want := CertificateStats{
 		ID:   statsID,
@@ -1838,48 +1906,6 @@ func TestStatsReport_GetCertificateStats_Success(t *testing.T) {
 	}
 
 	got, ok := r.GetCertificateStats(cert)
-
-	require.True(t, ok)
-	assert.Equal(t, want, got)
-}
-
-func TestStatsReport_GetCodecStats_MissingEntry(t *testing.T) {
-	codec := &RTPCodecParameters{statsID: "CODEC1"}
-	r := StatsReport{}
-
-	got, ok := r.GetCodecStats(codec)
-
-	assert.False(t, ok)
-	assert.Equal(t, CodecStats{}, got)
-}
-
-func TestStatsReport_GetCodecStats_WrongType(t *testing.T) {
-	codec := &RTPCodecParameters{statsID: "CODEC2"}
-
-	r := StatsReport{
-		"CODEC2": PeerConnectionStats{ID: "not-codec"},
-	}
-
-	got, ok := r.GetCodecStats(codec)
-
-	assert.False(t, ok)
-	assert.Equal(t, CodecStats{}, got)
-}
-
-func TestStatsReport_GetCodecStats_Success(t *testing.T) {
-	statsID := "CODEC3"
-	codec := &RTPCodecParameters{statsID: statsID}
-
-	want := CodecStats{
-		ID:   statsID,
-		Type: StatsTypeCodec,
-	}
-
-	r := StatsReport{
-		statsID: want,
-	}
-
-	got, ok := r.GetCodecStats(codec)
 
 	require.True(t, ok)
 	assert.Equal(t, want, got)

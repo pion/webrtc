@@ -580,9 +580,9 @@ type OutboundRTPStreamStats struct {
 	// Must not exist for audio.
 	Rid string `json:"rid"`
 
-	// MediaSourceID is the identifier of the stats object representing the track currently
-	// attached to the sender of this stream, an RTCMediaSourceStats.
-	MediaSourceID string `json:"mediaSourceId"`
+	// nolint:godox
+	// TODO: add media-source stats.
+	// MediaSourceID string `json:"mediaSourceId"`
 
 	// Timestamp is the timestamp associated with this object.
 	Timestamp StatsTimestamp `json:"timestamp"`
@@ -1293,11 +1293,6 @@ type TransportStats struct {
 	// not including headers or padding.
 	BytesReceived uint64 `json:"bytesReceived"`
 
-	// RTCPTransportStatsID is the ID of the transport that gives stats for the RTCP
-	// component If RTP and RTCP are not multiplexed and this record has only
-	// the RTP component stats.
-	RTCPTransportStatsID string `json:"rtcpTransportStatsId"`
-
 	// ICERole is set to the current value of the "role" attribute of the underlying
 	// DTLSTransport's "iceTransport".
 	ICERole ICERole `json:"iceRole"`
@@ -1315,11 +1310,11 @@ type TransportStats struct {
 
 	// LocalCertificateID is the ID of the CertificateStats for the local certificate.
 	// Present only if DTLS is negotiated.
-	LocalCertificateID string `json:"localCertificateId"`
+	LocalCertificateID string `json:"localCertificateId,omitempty"`
 
 	// RemoteCertificateID is the ID of the CertificateStats for the remote certificate.
 	// Present only if DTLS is negotiated.
-	RemoteCertificateID string `json:"remoteCertificateId"`
+	RemoteCertificateID string `json:"remoteCertificateId,omitempty"`
 
 	// TLSVersion is the negotiated DTLS version as four uppercase hexadecimal digits.
 	// It is omitted from JSON until DTLS negotiation completes.
@@ -1707,7 +1702,7 @@ type CertificateStats struct {
 	// IssuerCertificateID refers to the stats object that contains the next certificate
 	// in the certificate chain. If the current certificate is at the end of the chain
 	// (i.e. a self-signed certificate), this will not be set.
-	IssuerCertificateID string `json:"issuerCertificateId"`
+	IssuerCertificateID string `json:"issuerCertificateId,omitempty"`
 }
 
 func (s CertificateStats) statsMarker() {}

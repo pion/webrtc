@@ -8,12 +8,18 @@ package webrtc
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"regexp"
 	"testing"
@@ -103,10 +109,7 @@ func testInvalidFingerprintCausesFailed(t *testing.T, restart bool) { //nolint:c
 		offer = *pcOffer.LocalDescription()
 		// Replace with invalid fingerprint
 		re := regexp.MustCompile(`sha-256 (.*?)\r`)
-		offer.SDP = re.ReplaceAllString(
-			offer.SDP,
-			"sha-256 AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA\r",
-		)
+		offer.SDP = re.ReplaceAllString(offer.SDP, "sha-256 AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA\r")
 
 		assert.NoError(t, pcAnswer.SetRemoteDescription(offer))
 
@@ -114,10 +117,7 @@ func testInvalidFingerprintCausesFailed(t *testing.T, restart bool) { //nolint:c
 		assert.NoError(t, err)
 		assert.NoError(t, pcAnswer.SetLocalDescription(answer))
 
-		answer.SDP = re.ReplaceAllString(
-			answer.SDP,
-			"sha-256 AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA\r",
-		)
+		answer.SDP = re.ReplaceAllString(answer.SDP, "sha-256 AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA\r")
 
 		assert.NoError(t, pcOffer.SetRemoteDescription(answer))
 	case <-time.After(5 * time.Second):
@@ -298,6 +298,8 @@ func TestPeerConnection_DTLSVersion(t *testing.T) {
 
 			for _, peer := range []*PeerConnection{offer, answer} {
 				stats := getTransportStats(t, peer.GetStats(), peer.dtlsTransport)
+				assert.Equal(t, DTLSTransportStateNew, stats.DTLSState)
+				assert.Equal(t, ICETransportStateNew, stats.ICEState)
 				encoded, marshalErr := json.Marshal(stats)
 				require.NoError(t, marshalErr)
 				var fields map[string]json.RawMessage
@@ -360,9 +362,7 @@ func TestDTLSTransport_InvalidVersionRange(t *testing.T) {
 			transport, err := api.NewDTLSTransport(nil, nil)
 			require.NoError(t, err)
 			cert := transport.certificates[0]
-			opts := transport.dtlsSharedOptions(tls.Certificate{
-				Certificate: [][]byte{cert.x509Cert.Raw}, PrivateKey: cert.privateKey,
-			})
+			opts := transport.dtlsSharedOptions(tls.Certificate{Certificate: [][]byte{cert.x509Cert.Raw}, PrivateKey: cert.privateKey})
 			addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4444}
 			_, err = dtls.DetachedClient(addr, transport.toDTLSClientOptions(opts)...)
 			require.Error(t, err)
@@ -660,7 +660,30 @@ func TestDTLSTransport_verifyPeerCertificateFunc_ParseError(t *testing.T) {
 	rawCert := []byte("not a certificate")
 	err := transport.verifyPeerCertificateFunc()([][]byte{rawCert}, nil)
 	assert.Error(t, err)
-	assert.Equal(t, rawCert, transport.GetRemoteCertificate())
+	assert.Nil(t, transport.GetRemoteCertificate())
+}
+
+func TestDTLSTransport_verifyPeerCertificateFunc_FingerprintMismatch(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	certificate, err := GenerateCertificate(key)
+	require.NoError(t, err)
+	fingerprints, err := certificate.GetFingerprints()
+	require.NoError(t, err)
+	rawCerts := [][]byte{certificate.x509Cert.Raw}
+
+	transport := &DTLSTransport{api: NewAPI(), remoteParameters: DTLSParameters{
+		Fingerprints: []DTLSFingerprint{{Algorithm: "sha-256", Value: "00"}},
+	}}
+	err = transport.verifyPeerCertificateFunc()(rawCerts, nil)
+	assert.ErrorIs(t, err, errNoMatchingCertificateFingerprint)
+	assert.Nil(t, transport.GetRemoteCertificate())
+	assert.Nil(t, transport.remoteCertificates)
+
+	transport.remoteParameters.Fingerprints = fingerprints
+	require.NoError(t, transport.verifyPeerCertificateFunc()(rawCerts, nil))
+	assert.Equal(t, rawCerts[0], transport.GetRemoteCertificate())
+	assert.Equal(t, rawCerts, transport.remoteCertificates)
 }
 
 func TestDTLSTransport_toDTLSServerOptions_IncludesOptionalOptions(t *testing.T) {
@@ -685,8 +708,8 @@ func TestDTLSTransport_toDTLSServerOptions_IncludesOptionalOptions(t *testing.T)
 		{
 			name: "CertificateRequestMessageHook",
 			configure: func(se *SettingEngine) {
-				se.dtls.certificateRequestMessageHook = func(m handshake.MessageCertificateRequest) handshake.Message {
-					return &m
+				se.dtls.certificateRequestMessageHook = func(m handshake.Message) handshake.Message {
+					return m
 				}
 			},
 			wantExtra: 1,
@@ -697,8 +720,8 @@ func TestDTLSTransport_toDTLSServerOptions_IncludesOptionalOptions(t *testing.T)
 				se.dtls.serverHelloMessageHook = func(m handshake.MessageServerHello) handshake.Message {
 					return &m
 				}
-				se.dtls.certificateRequestMessageHook = func(m handshake.MessageCertificateRequest) handshake.Message {
-					return &m
+				se.dtls.certificateRequestMessageHook = func(m handshake.Message) handshake.Message {
+					return m
 				}
 			},
 			wantExtra: 2,
@@ -808,4 +831,42 @@ func TestDTLSTransport_StartContextInterruptedWhileWaitingForICE(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDTLSTransport_Stats_RemoteCertificateChain(t *testing.T) {
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "ca"},
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leafTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "leaf"},
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caTemplate, &leafKey.PublicKey, caKey)
+	require.NoError(t, err)
+
+	transport := &DTLSTransport{remoteCertificates: [][]byte{leafDER, caDER}}
+	transport.setRemoteCertificateStats()
+	transportStats, certificateStats := transport.stats()
+	require.Len(t, certificateStats, 2)
+	certificates := map[string]CertificateStats{}
+	for _, c := range certificateStats {
+		certificates[c.ID] = c
+	}
+	leaf := certificates[transportStats.RemoteCertificateID]
+	assert.Equal(t, base64.StdEncoding.EncodeToString(leafDER), leaf.Base64Certificate)
+	ca := certificates[leaf.IssuerCertificateID]
+	assert.Equal(t, base64.StdEncoding.EncodeToString(caDER), ca.Base64Certificate)
+	assert.Empty(t, ca.IssuerCertificateID)
 }
