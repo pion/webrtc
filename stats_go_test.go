@@ -2028,3 +2028,30 @@ func TestStatsReport_DataChannelsHaveDistinctStableIDs(t *testing.T) {
 		require.Equal(t, stats.ID, current.ID)
 	}
 }
+
+func TestPeerConnection_GetStats_WhileConnecting(t *testing.T) {
+	offerPC, answerPC, err := newPair()
+	require.NoError(t, err)
+	defer closePairNow(t, offerPC, answerPC)
+
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				offerPC.GetStats()
+				answerPC.GetStats()
+			}
+		}
+	}()
+
+	connected := untilConnectionState(PeerConnectionStateConnected, offerPC, answerPC)
+	require.NoError(t, signalPair(offerPC, answerPC))
+	<-connected
+	close(done)
+	<-stopped
+}
