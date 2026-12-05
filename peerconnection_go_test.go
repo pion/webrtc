@@ -1766,6 +1766,7 @@ func TestPeerConnectionNilCallback(t *testing.T) {
 
 	pc.onNegotiationNeeded()
 	pc.negotiationNeededOp()
+	require.Eventually(t, pc.isNegotiationNeeded.Load, time.Second, time.Millisecond)
 	pc.OnNegotiationNeeded(func() {
 		assert.Fail(t, "OnNegotiationNeeded called")
 	})
