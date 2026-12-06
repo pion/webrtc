@@ -530,7 +530,14 @@ func (t *DTLSTransport) start(
 }
 
 func (t *DTLSTransport) dtlsSharedOptions(certificate tls.Certificate) []dtls.Option {
+	retransmissionInterval := t.api.settingEngine.dtls.retransmissionInterval
+	if retransmissionInterval <= 0 {
+		// RFC 9147 recommends 400 ms for DTLS-SRTP: https://www.rfc-editor.org/rfc/rfc9147.html#section-5.8.2
+		retransmissionInterval = 400 * time.Millisecond
+	}
+
 	sharedOpts := []dtls.Option{
+		dtls.WithFlightInterval(retransmissionInterval),
 		dtls.WithMinVersion(cmp.Or(t.api.settingEngine.dtls.minVersion, protocol.Version1_2)),
 		dtls.WithMaxVersion(cmp.Or(t.api.settingEngine.dtls.maxVersion, protocol.Version1_3)),
 		dtls.WithCertificates(certificate),
@@ -545,13 +552,6 @@ func (t *DTLSTransport) dtlsSharedOptions(certificate tls.Certificate) []dtls.Op
 		sharedOpts = append(
 			sharedOpts,
 			dtls.WithCustomCipherSuites(t.api.settingEngine.dtls.customCipherSuites),
-		)
-	}
-
-	if t.api.settingEngine.dtls.retransmissionInterval > 0 {
-		sharedOpts = append(
-			sharedOpts,
-			dtls.WithFlightInterval(t.api.settingEngine.dtls.retransmissionInterval),
 		)
 	}
 

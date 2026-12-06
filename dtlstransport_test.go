@@ -546,7 +546,7 @@ func TestDTLSTransport_dtlsSharedOptions_IncludesOptionalOptions(t *testing.T) {
 			configure: func(se *SettingEngine) {
 				se.dtls.retransmissionInterval = time.Second
 			},
-			wantExtra: 1,
+			wantExtra: 0,
 		},
 		{
 			name: "ReplayProtectionWindow",
@@ -604,7 +604,7 @@ func TestDTLSTransport_dtlsSharedOptions_IncludesOptionalOptions(t *testing.T) {
 				se.dtls.rootCAs = x509.NewCertPool()
 				se.dtls.keyLogWriter = &bytes.Buffer{}
 			},
-			wantExtra: 7,
+			wantExtra: 6,
 		},
 		{
 			name: "SupportedProtocols",

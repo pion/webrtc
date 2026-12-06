@@ -550,7 +550,8 @@ func (e *SettingEngine) SetDTLSMaxVersion(version protocol.Version) {
 	e.dtls.maxVersion = version
 }
 
-// SetDTLSRetransmissionInterval sets the retranmission interval for DTLS.
+// SetDTLSRetransmissionInterval sets the initial DTLS handshake retransmission interval.
+// A non-positive interval uses the WebRTC default of 400 ms.
 func (e *SettingEngine) SetDTLSRetransmissionInterval(interval time.Duration) {
 	e.dtls.retransmissionInterval = interval
 }
