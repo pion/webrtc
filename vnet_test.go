@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func createVNetPair(t *testing.T, interceptorRegistry *interceptor.Registry) (
+func createVNetPair(t *testing.T, interceptorRegistry *interceptor.Registry, apiOptions ...func(*API)) (
 	*PeerConnection,
 	*PeerConnection,
 	*vnet.Router,
@@ -54,6 +54,7 @@ func createVNetPair(t *testing.T, interceptorRegistry *interceptor.Registry) (
 	if interceptorRegistry != nil {
 		offerOptions = append(offerOptions, WithInterceptorRegistry(interceptorRegistry))
 	}
+	offerOptions = append(offerOptions, apiOptions...)
 	offerPeerConnection, err := NewAPI(offerOptions...).NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
 
@@ -61,6 +62,7 @@ func createVNetPair(t *testing.T, interceptorRegistry *interceptor.Registry) (
 	if interceptorRegistry != nil {
 		answerOptions = append(answerOptions, WithInterceptorRegistry(interceptorRegistry))
 	}
+	answerOptions = append(answerOptions, apiOptions...)
 	answerPeerConnection, err := NewAPI(answerOptions...).NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
 

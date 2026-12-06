@@ -859,7 +859,7 @@ func TestRTPReceiverRTXStreamInfoMimeType(t *testing.T) {
 			}
 			assert.Equal(t, 1, rtxCount, "expected exactly one RTX StreamInfo with MimeType %q, got %d (all types: %v)", MimeTypeRTX, rtxCount, mimeTypes(boundStreamInfos))
 			assert.Equal(t, tt.configureNack, readerWrappedByMimeType[MimeTypeVP8], "primary reader wrapper")
-			assert.False(t, readerWrappedByMimeType[MimeTypeRTX], "RTX reader wrapper")
+			assert.Equal(t, tt.configureNack, readerWrappedByMimeType[MimeTypeRTX], "RTX reader wrapper")
 
 			rtpReceiver := <-rtpReceiverReceived
 			rtpReceiver.mu.RLock()

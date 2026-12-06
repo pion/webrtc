@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,10 +23,12 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
+	"github.com/pion/sdp/v3"
 	"github.com/pion/transport/v5/test"
 	"github.com/pion/transport/v5/vnet"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // E2E test of the features of Interceptors
@@ -548,7 +551,6 @@ func testInterceptorNack(t *testing.T, requestNack bool) { //nolint:cyclop
 // occur, a short grace period ensures no duplicate NACK/RTX messages appear.
 // Any additional NACK or RTX triggers a test failure.
 func TestNackTriggersSingleRTX(t *testing.T) { //nolint:cyclop
-	t.Skip()
 	defer test.TimeOut(time.Second * 10).Stop()
 
 	type RTXTestState struct {
@@ -724,6 +726,200 @@ func TestNackTriggersSingleRTX(t *testing.T) { //nolint:cyclop
 	assert.Equal(t, 1, state.nackCount)
 	assert.Equal(t, 1, state.rtxCount)
 	state.Unlock()
+}
+
+// ridToRRIDOnRTX returns an interceptor that moves the RID header extension of
+// outgoing RTX packets to the repaired RID extension, as a simulcast browser sends them.
+func ridToRRIDOnRTX() *mock_interceptor.Factory {
+	return &mock_interceptor.Factory{
+		NewInterceptorFn: func(string) (interceptor.Interceptor, error) {
+			return &mock_interceptor.Interceptor{
+				BindLocalStreamFn: func(info *interceptor.StreamInfo, writer interceptor.RTPWriter) interceptor.RTPWriter {
+					var ridID, rridID uint8
+					for _, ext := range info.RTPHeaderExtensions {
+						switch ext.URI {
+						case sdp.SDESRTPStreamIDURI:
+							ridID = uint8(ext.ID) //nolint:gosec // G115
+						case sdp.SDESRepairRTPStreamIDURI:
+							rridID = uint8(ext.ID) //nolint:gosec // G115
+						}
+					}
+
+					return interceptor.RTPWriterFunc(
+						func(header *rtp.Header, payload []byte, attributes interceptor.Attributes) (int, error) {
+							if rid := header.GetExtension(ridID); header.SSRC == info.SSRCRetransmission && rid != nil {
+								rid = append([]byte(nil), rid...)
+								if err := header.DelExtension(ridID); err != nil {
+									return 0, err
+								}
+								if err := header.SetExtension(rridID, rid); err != nil {
+									return 0, err
+								}
+							}
+
+							return writer.Write(header, payload, attributes)
+						},
+					)
+				},
+			}, nil
+		},
+	}
+}
+
+// TestNackStopsAfterRTX_Simulcast drops one media packet of a RID-only simulcast layer
+// and asserts that the receiver stops sending NACKs for it once the RTX repair has arrived.
+func TestNackStopsAfterRTX_Simulcast(t *testing.T) { //nolint:cyclop
+	defer test.TimeOut(time.Second * 30).Stop()
+	report := test.CheckRoutines(t)
+	defer report()
+
+	rids := []string{"a", "b"}
+
+	var (
+		lostSeq      atomic.Int32
+		nacksForLost atomic.Uint32
+		lostSSRC     atomic.Uint32
+	)
+	lostSeq.Store(-1)
+
+	mediaEngine := &MediaEngine{}
+	require.NoError(t, mediaEngine.RegisterDefaultCodecs())
+	registry := &interceptor.Registry{}
+	registry.Add(ridToRRIDOnRTX())
+	registry.Add(&mock_interceptor.Factory{
+		NewInterceptorFn: func(string) (interceptor.Interceptor, error) {
+			return &mock_interceptor.Interceptor{
+				BindRTCPWriterFn: func(writer interceptor.RTCPWriter) interceptor.RTCPWriter {
+					return interceptor.RTCPWriterFunc(func(pkts []rtcp.Packet, attrs interceptor.Attributes) (int, error) {
+						for _, p := range pkts {
+							nack, ok := p.(*rtcp.TransportLayerNack)
+							if !ok || nack.MediaSSRC != lostSSRC.Load() {
+								continue
+							}
+							for _, pair := range nack.Nacks {
+								for _, seq := range pair.PacketList() {
+									if int32(seq) == lostSeq.Load() {
+										nacksForLost.Add(1)
+									}
+								}
+							}
+						}
+
+						return writer.Write(pkts, attrs)
+					})
+				},
+			}, nil
+		},
+	})
+	require.NoError(t, RegisterDefaultInterceptors(mediaEngine, registry))
+
+	pcOffer, pcAnswer, wan := createVNetPair(t, registry, WithMediaEngine(mediaEngine))
+
+	writers := make([]*TrackLocalStaticRTP, len(rids))
+	for i, rid := range rids {
+		writer, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion", WithRTPStreamID(rid))
+		require.NoError(t, err)
+		writers[i] = writer
+	}
+	sender, err := pcOffer.AddTrack(writers[0])
+	require.NoError(t, err)
+	require.NoError(t, sender.AddEncoding(writers[1]))
+
+	var midID, ridID uint8
+	for _, extension := range sender.GetParameters().HeaderExtensions {
+		switch extension.URI {
+		case sdp.SDESMidURI:
+			midID = uint8(extension.ID) //nolint:gosec // G115
+		case sdp.SDESRTPStreamIDURI:
+			ridID = uint8(extension.ID) //nolint:gosec // G115
+		}
+	}
+	require.NotZero(t, midID)
+	require.NotZero(t, ridID)
+
+	var repaired, tracksStarted atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(len(rids))
+	pcAnswer.OnTrack(func(remote *TrackRemote, _ *RTPReceiver) {
+		defer wg.Done()
+		tracksStarted.Add(1)
+		for {
+			pkt, attributes, readErr := remote.ReadRTP()
+			if readErr != nil {
+				return
+			}
+			if attributes.Get(AttributeRtxSequenceNumber) != nil && int32(pkt.SequenceNumber) == lostSeq.Load() &&
+				uint32(remote.SSRC()) == lostSSRC.Load() {
+				repaired.Add(1)
+			}
+		}
+	})
+
+	require.NoError(t, signalPairWithModification(pcOffer, pcAnswer, func(sdp string) string {
+		return regexp.MustCompile("(?m)[\r\n]+^.*a=ssrc.*$").ReplaceAllString(sdp, "")
+	}))
+
+	encodings := sender.GetParameters().Encodings
+	lostSSRC.Store(uint32(encodings[0].SSRC))
+	require.NotZero(t, encodings[0].RTX.SSRC)
+
+	var dropNext atomic.Bool
+	wan.AddChunkFilter(func(c vnet.Chunk) bool {
+		h := &rtp.Header{}
+		if _, parseErr := h.Unmarshal(c.UserData()); parseErr != nil {
+			return true
+		}
+		if h.SSRC == lostSSRC.Load() && dropNext.CompareAndSwap(true, false) {
+			lostSeq.Store(int32(h.SequenceNumber))
+
+			return false
+		}
+
+		return true
+	})
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			if _, _, readErr := sender.Read(buf); readErr != nil {
+				return
+			}
+		}
+	}()
+
+	var sequenceNumber uint16
+	writePackets := func() {
+		time.Sleep(20 * time.Millisecond)
+		sequenceNumber++
+		for _, writer := range writers {
+			pkt := &rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: sequenceNumber}, Payload: []byte{0x00}}
+			require.NoError(t, pkt.Header.SetExtension(midID, []byte("0")))
+			require.NoError(t, pkt.Header.SetExtension(ridID, []byte(writer.RID())))
+			require.NoError(t, writer.WriteRTP(pkt))
+		}
+	}
+
+	for tracksStarted.Load() != int32(len(rids)) { //nolint:gosec // G115
+		writePackets()
+	}
+	dropNext.Store(true)
+	for repaired.Load() == 0 {
+		writePackets()
+	}
+
+	nacksAtRepair := nacksForLost.Load()
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		writePackets()
+	}
+	nacksAfterRepair := nacksForLost.Load() - nacksAtRepair
+
+	assert.NoError(t, wan.Stop())
+	closePairNow(t, pcOffer, pcAnswer)
+	wg.Wait()
+
+	assert.NotZero(t, nacksAtRepair, "expected a NACK for the dropped packet")
+	assert.LessOrEqual(t, nacksAfterRepair, uint32(1), "NACKs for seq %d continued after its repair", lostSeq.Load())
+	assert.Equal(t, int32(1), repaired.Load())
 }
 
 // TestNackNotSentForRTX verifies that NACKs are never emitted with

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/pion/interceptor"
+	mock_interceptor "github.com/pion/interceptor/pkg/mock"
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
@@ -1835,6 +1836,23 @@ func (s *simulcastTestTrackLocal) WriteRTP(pkt *rtp.Packet) error {
 	return util.FlattenErrs(writeErrs)
 }
 
+// primaryOnlyWrapperFactory wraps the readers of non-RTX remote streams and passes RTX streams through.
+func primaryOnlyWrapperFactory() *mock_interceptor.Factory {
+	return &mock_interceptor.Factory{
+		NewInterceptorFn: func(string) (interceptor.Interceptor, error) {
+			return &mock_interceptor.Interceptor{
+				BindRemoteStreamFn: func(info *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
+					if strings.HasSuffix(strings.ToLower(info.MimeType), "/rtx") {
+						return reader
+					}
+
+					return interceptor.RTPReaderFunc(reader.Read)
+				},
+			}, nil
+		},
+	}
+}
+
 func TestPeerConnection_RIDRepairReaderStartsForPrimaryWrapper(t *testing.T) { //nolint:cyclop
 	for _, primaryFirst := range []bool{true, false} {
 		name := "RTX first"
@@ -1852,7 +1870,7 @@ func TestPeerConnection_RIDRepairReaderStartsForPrimaryWrapper(t *testing.T) { /
 			require.NoError(t, mediaEngine.RegisterDefaultCodecs())
 			require.NoError(t, ConfigureSimulcastExtensionHeaders(mediaEngine))
 			ir := &interceptor.Registry{}
-			require.NoError(t, ConfigureNack(mediaEngine, ir))
+			ir.Add(primaryOnlyWrapperFactory())
 			api := NewAPI(WithMediaEngine(mediaEngine), WithInterceptorRegistry(ir))
 			pcOffer, pcAnswer, err := api.newPair(Configuration{})
 			require.NoError(t, err)

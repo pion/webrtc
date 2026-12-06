@@ -704,7 +704,11 @@ func (r *RTPReceiver) maybeStartRepairStreamReader(track *trackStreams) { //noli
 	go func() {
 		for {
 			b := r.rtxPool.Get().([]byte) // nolint:forcetypeassert
-			i, attributes, err := repairInterceptor.Read(b, nil)
+			attributes := interceptor.Attributes{}
+			if ssrc := remoteTrack.SSRC(); ssrc != 0 {
+				attributes.SetRepairedSSRC(uint32(ssrc))
+			}
+			i, attributes, err := repairInterceptor.Read(b, attributes)
 			if err != nil {
 				r.rtxPool.Put(b) // nolint:staticcheck
 
