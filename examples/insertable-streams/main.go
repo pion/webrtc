@@ -67,7 +67,7 @@ func main() {
 		}
 	}()
 
-	iceConnectedCtx, iceConnectedCtxCancel := context.WithCancel(context.Background())
+	connectedCtx, connectedCtxCancel := context.WithCancel(context.Background())
 	go func() {
 		// Open a IVF file and start reading using our IVFReader
 		file, ivfErr := os.Open("output.ivf")
@@ -81,7 +81,7 @@ func main() {
 		}
 
 		// Wait for connection established
-		<-iceConnectedCtx.Done()
+		<-connectedCtx.Done()
 
 		// Send our video file frame at a time. Pace our sending so we send it at the same speed it should be played back as.
 		// This isn't required since the video is timestamped, but we will such much higher loss if we send all at once.
@@ -119,15 +119,16 @@ func main() {
 	// This will notify you when the peer has connected/disconnected
 	peerConnection.OnICEConnectionStateChange(func(connectionState webrtc.ICEConnectionState) {
 		fmt.Printf("Connection State has changed %s \n", connectionState.String())
-		if connectionState == webrtc.ICEConnectionStateConnected {
-			iceConnectedCtxCancel()
-		}
 	})
 
 	// Set the handler for Peer connection state
 	// This will notify you when the peer has connected/disconnected
 	peerConnection.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		fmt.Printf("Peer Connection State has changed: %s\n", state.String())
+
+		if state == webrtc.PeerConnectionStateConnected {
+			connectedCtxCancel()
+		}
 
 		if state == webrtc.PeerConnectionStateFailed {
 			// Wait until PeerConnection has had no network activity for 30 seconds or another failure.
