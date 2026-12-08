@@ -341,7 +341,7 @@ func TestPeerConnection_Media_Disconnected(t *testing.T) { //nolint:cyclop
 					}
 				}
 
-				time.Sleep(time.Second)
+				time.Sleep(10 * time.Millisecond)
 			}
 
 			keepPackets.Store(false)

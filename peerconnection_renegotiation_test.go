@@ -593,6 +593,7 @@ func TestPeerConnection_Renegotiation_Trickle(t *testing.T) {
 	defer report()
 
 	settingEngine := SettingEngine{}
+	settingEngine.SetSTUNGatherTimeout(time.Second)
 
 	api := NewAPI(WithSettingEngine(settingEngine))
 
