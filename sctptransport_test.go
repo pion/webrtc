@@ -186,6 +186,7 @@ func TestSCTPTransportStartContextCancelAfterConnected(t *testing.T) {
 	n, err := receiver.Read(buf)
 	require.NoError(t, err)
 	assert.Equal(t, message, buf[:n])
+	require.NoError(t, receiver.SetReadDeadline(time.Time{}))
 	assert.Equal(t, SCTPTransportStateConnected, stackA.sctp.State())
 }
 
