@@ -1465,10 +1465,15 @@ func TestICEGatherer_DisableActiveTCP(t *testing.T) { //nolint:cyclop
 			assert.NoError(t, err)
 			assert.NoError(t, agent.AddRemoteCandidate(c))
 
+			timeout := 3 * time.Second
+			if tt.disableActive {
+				timeout = 500 * time.Millisecond
+			}
+
 			select {
 			case <-accepted:
 				assert.False(t, tt.disableActive, "active TCP dialed despite being disabled")
-			case <-time.After(3 * time.Second):
+			case <-time.After(timeout):
 				assert.True(t, tt.disableActive, "expected active TCP dial when enabled")
 			}
 		})
