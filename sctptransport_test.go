@@ -500,6 +500,8 @@ func TestSCTPTransportOutOfBandNegotiatedDataChannelDetach(t *testing.T) { //nol
 				n, err1 := dc1.dataChannel.Read(buf)
 				assert.NoError(t, err1)
 				assert.Equal(t, "hello", string(buf[:n]), "invalid read")
+				// The deadline's goroutine otherwise outlives this test.
+				assert.NoError(t, dc1.dataChannel.SetReadDeadline(time.Time{}))
 			}()
 			go func() {
 				defer wg.Done()
