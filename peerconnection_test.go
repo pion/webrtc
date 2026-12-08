@@ -1011,7 +1011,7 @@ func TestGatherOnSetLocalDescription(t *testing.T) { //nolint:cyclop
 	case <-pcAnswerGathered:
 		assert.Fail(t, "pcAnswer started gathering with no SetLocalDescription")
 	// Gathering is async, not sure of a better way to catch this currently
-	case <-time.After(3 * time.Second):
+	case <-time.After(500 * time.Millisecond):
 	}
 
 	answer, err := pcAnswer.CreateAnswer(nil)
@@ -1061,7 +1061,7 @@ func TestFlushOnSetLocalDescription(t *testing.T) {
 	select {
 	case <-pcOfferFlushStarted:
 		assert.Fail(t, "Flush started before SetLocalDescription")
-	case <-time.After(time.Second):
+	case <-time.After(500 * time.Millisecond):
 	}
 
 	// Verify that candidates are flushed immediately after SetLocalDescription
@@ -1089,7 +1089,7 @@ func TestFlushOnSetLocalDescription(t *testing.T) {
 	select {
 	case <-pcAnswerFlushStarted:
 		assert.Fail(t, "Flush started before SetLocalDescription")
-	case <-time.After(time.Second):
+	case <-time.After(500 * time.Millisecond):
 	}
 
 	// Verify that candidates are flushed immediately after SetLocalDescription

@@ -11,7 +11,6 @@ import (
 	"net"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -259,23 +258,19 @@ func TestICETransport_OnSelectedCandidatePairChange(t *testing.T) {
 	pcOffer, pcAnswer, err := newPair()
 	assert.NoError(t, err)
 
-	iceComplete := make(chan bool)
-	pcAnswer.OnICEConnectionStateChange(func(iceState ICEConnectionState) {
-		if iceState == ICEConnectionStateConnected {
-			time.Sleep(3 * time.Second)
-			close(iceComplete)
-		}
-	})
-
-	senderCalledCandidateChange := int32(0)
+	candidateChanged := make(chan struct{})
+	var once sync.Once
 	pcOffer.SCTP().Transport().ICETransport().OnSelectedCandidatePairChange(func(*ICECandidatePair) {
-		atomic.StoreInt32(&senderCalledCandidateChange, 1)
+		once.Do(func() { close(candidateChanged) })
 	})
 
 	assert.NoError(t, signalPair(pcOffer, pcAnswer))
-	<-iceComplete
 
-	assert.NotEmpty(t, atomic.LoadInt32(&senderCalledCandidateChange), "Sender ICETransport OnSelectedCandidateChange was never called")
+	select {
+	case <-candidateChanged:
+	case <-time.After(10 * time.Second):
+		assert.Fail(t, "Sender ICETransport OnSelectedCandidateChange was never called")
+	}
 
 	closePairNow(t, pcOffer, pcAnswer)
 }
