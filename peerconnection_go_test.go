@@ -808,12 +808,14 @@ func TestPeerConnectionTrickle(t *testing.T) { //nolint:cyclop
 	offer, err := offerPC.CreateOffer(nil)
 	assert.NoError(t, err)
 
+	offerGatheringComplete := GatheringCompletePromise(offerPC)
 	assert.NoError(t, offerPC.SetLocalDescription(offer))
 	assert.NoError(t, answerPC.SetRemoteDescription(offer))
 
 	answer, err := answerPC.CreateAnswer(nil)
 	assert.NoError(t, err)
 
+	answerGatheringComplete := GatheringCompletePromise(answerPC)
 	assert.NoError(t, answerPC.SetLocalDescription(answer))
 	assert.NoError(t, offerPC.SetRemoteDescription(answer))
 
@@ -828,6 +830,8 @@ func TestPeerConnectionTrickle(t *testing.T) { //nolint:cyclop
 
 	<-answerPCConnected.Done()
 	<-offerPCConnected.Done()
+	<-offerGatheringComplete
+	<-answerGatheringComplete
 	closePairNow(t, offerPC, answerPC)
 }
 
