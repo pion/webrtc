@@ -2352,7 +2352,8 @@ func Test_IPv6(t *testing.T) {
 		if err != nil {
 			t.Skipf("IPv6 loopback is unavailable: %v", err)
 		}
-		mux := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: conn})
+		mux, err := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: conn})
+		require.NoError(t, err)
 		defer func() { require.NoError(t, mux.Close()) }()
 		settingEngine.SetICEUDPMux(mux)
 		peers[i], err = NewAPI(WithSettingEngine(settingEngine)).NewPeerConnection(Configuration{})

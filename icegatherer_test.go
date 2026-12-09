@@ -86,7 +86,8 @@ func TestICEGatherer_UDPMuxSrflx(t *testing.T) {
 
 	muxConn, err := listenConfig.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
 	require.NoError(t, err)
-	mux := NewICEUniversalUDPMux(nil, muxConn, 0)
+	mux, err := NewICEUniversalUDPMux(nil, muxConn, 0)
+	require.NoError(t, err)
 	defer func() { assert.NoError(t, mux.Close()) }()
 
 	se := SettingEngine{}

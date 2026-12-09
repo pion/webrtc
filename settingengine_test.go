@@ -196,7 +196,8 @@ func TestSettingEngine_SetICETCP(t *testing.T) {
 		_ = listener.Close()
 	}()
 
-	tcpMux := NewICETCPMux(nil, listener, 8)
+	tcpMux, err := NewICETCPMux(nil, listener, 8)
+	assert.NoError(t, err)
 
 	defer func() {
 		_ = tcpMux.Close()
