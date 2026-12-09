@@ -101,7 +101,10 @@ func main() {
 
 	fmt.Printf("Listening for ICE TCP at %s\n", tcpListener.Addr())
 
-	tcpMux := webrtc.NewICETCPMux(nil, tcpListener, 8)
+	tcpMux, err := webrtc.NewICETCPMux(nil, tcpListener, 8)
+	if err != nil {
+		panic(err)
+	}
 	settingEngine.SetICETCPMux(tcpMux)
 
 	api = webrtc.NewAPI(webrtc.WithSettingEngine(settingEngine))
