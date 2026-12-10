@@ -38,8 +38,8 @@ github.com/pion/datachannel v1.6.4 h1:yFynqnFQ2Z+R01+kJmcU6SAMemRst972ZjKJVtb8/4
 github.com/pion/datachannel v1.6.4/go.mod h1:AyOmAGX4Y8UHfhGTXwL5bwpIfCD2GPxfm2+h00WJ7nQ=
 github.com/pion/dtls/v3 v3.1.16 h1:xZgZsNO24nM3wNGHvmKCt/6J6nwy6KORjFY0YlQGDdA=
 github.com/pion/dtls/v3 v3.1.16/go.mod h1:iKFQNYrjsN2TiA2YKKMqB9MOZaFpjFULBI/A4sW0eyc=
-github.com/pion/dtls/v4 v4.0.2 h1:BOUlZEl/AOvKMQlnC0VWvh8LHQznTs0ziBfwLaywOxU=
-github.com/pion/dtls/v4 v4.0.2/go.mod h1:2fJZQvjuB/GlMwrtZQiSdJpWhhsxA5w8urFV00aum9E=
+github.com/pion/dtls/v4 v4.0.3 h1:FKn9RxeqeM14QSApg01ScT53cDzNz/NKaxdPHltZan0=
+github.com/pion/dtls/v4 v4.0.3/go.mod h1:IjY9kBnxuLa5h4ONAb+uf7fkFe108xwiwyaP1qsLVeQ=
 github.com/pion/format v0.0.1 h1:ZDTc7QooNJC36XHkr2fegUy5t2V1qy94PL/VZmbLSYI=
 github.com/pion/format v0.0.1/go.mod h1:nkWOXH08f9wO7ASKOvAkLvY0/a8AiKB/vfSsnIeob3w=
 github.com/pion/ice/v5 v5.0.0-rc.11 h1:sN4omG1tBKEnuFeVQDMyLkLhdTqr9ANcwHN7O0ml5nw=
