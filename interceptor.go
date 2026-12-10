@@ -8,6 +8,7 @@ package webrtc
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/ccfb"
@@ -303,15 +304,36 @@ func ConfigureFlexFEC03(
 }
 
 // interceptorToTrackLocalWriter is an RTPWriter that holds a reference to interceptor.RTPWriter.
-type interceptorToTrackLocalWriter struct{ interceptor atomic.Value } // interceptor.RTPWriter }
+// It keeps SequenceNumber and Timestamp continuous when ReplaceTrack changes the track writing to it.
+type interceptorToTrackLocalWriter struct {
+	interceptor atomic.Value // interceptor.RTPWriter
+
+	trackReplaced                             bool
+	replacedAt                                time.Time
+	lastSequenceNumber, sequenceNumberOffset  uint16
+	clockRate, lastTimestamp, timestampOffset uint32
+}
 
 // WriteRTP writes an RTP packet using the underlying interceptor.RTPWriter.
 func (i *interceptorToTrackLocalWriter) WriteRTP(header *rtp.Header, payload []byte) (int, error) {
-	if writer, ok := i.interceptor.Load().(interceptor.RTPWriter); ok && writer != nil {
-		return writer.Write(header, payload, nil)
+	writer, ok := i.interceptor.Load().(interceptor.RTPWriter)
+	if !ok || writer == nil {
+		return 0, nil
 	}
 
-	return 0, nil
+	if i.trackReplaced {
+		i.trackReplaced = false
+		elapsed := uint32(time.Since(i.replacedAt).Seconds() * float64(i.clockRate))
+		i.sequenceNumberOffset = i.lastSequenceNumber + 1 - header.SequenceNumber
+		i.timestampOffset = i.lastTimestamp + max(elapsed, 1) - header.Timestamp
+	}
+
+	header.SequenceNumber += i.sequenceNumberOffset
+	header.Timestamp += i.timestampOffset
+	i.lastSequenceNumber = header.SequenceNumber
+	i.lastTimestamp = header.Timestamp
+
+	return writer.Write(header, payload, nil)
 }
 
 // Write writes a raw RTP packet using the underlying interceptor.RTPWriter.

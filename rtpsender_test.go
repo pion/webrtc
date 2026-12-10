@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/pion/interceptor"
+	"github.com/pion/rtp"
 	"github.com/pion/transport/v5/test"
 	"github.com/pion/webrtc/v5/pkg/media"
 	"github.com/stretchr/testify/assert"
@@ -48,6 +49,7 @@ func Test_RTPSender_ReplaceTrack(t *testing.T) { //nolint:cyclop
 	receiver.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
 		assert.Equal(t, uint64(1), atomic.AddUint64(&onTrackCount, 1))
 
+		var last *rtp.Header
 		for {
 			pkt, _, err := track.ReadRTP()
 			if err != nil {
@@ -55,6 +57,13 @@ func Test_RTPSender_ReplaceTrack(t *testing.T) { //nolint:cyclop
 
 				return
 			}
+
+			if last != nil {
+				assert.Equal(t, last.SequenceNumber+1, pkt.SequenceNumber)
+				assert.Greater(t, pkt.Timestamp-last.Timestamp, uint32(0))
+				assert.Less(t, pkt.Timestamp-last.Timestamp, uint32(1<<31))
+			}
+			last = &pkt.Header
 
 			switch {
 			case pkt.Payload[len(pkt.Payload)-1] == 0xAA:

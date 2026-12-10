@@ -275,6 +275,13 @@ func (r *RTPSender) ReplaceTrack(track TrackLocal) error { //nolint:cyclop
 		[]RTPTransceiverDirection{RTPTransceiverDirectionSendonly},
 	)
 
+	// Before Bind, the new track can write as soon as it is bound
+	if writeStream, ok := context.writeStream.(*interceptorToTrackLocalWriter); ok {
+		writeStream.trackReplaced = true
+		writeStream.replacedAt = time.Now()
+		writeStream.clockRate = context.params.Codecs[0].ClockRate
+	}
+
 	// If we reach this point in the routine, there is only 1 track encoding
 	codec, err := track.Bind(&baseTrackLocalContext{
 		id:              context.ID(),
