@@ -1360,6 +1360,73 @@ func TestPeerConnection_GetStats_Closed(t *testing.T) {
 	pc.GetStats()
 }
 
+// GetStats on a closed PeerConnection must return the final values of the stats.
+func TestPeerConnection_GetStats_RetainedAfterClose(t *testing.T) {
+	offerPC, answerPC, router := createVNetPair(t, nil)
+	t.Cleanup(func() { assert.NoError(t, router.Stop()) })
+	t.Cleanup(func() { closePairNow(t, offerPC, answerPC) })
+
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+	require.NoError(t, err)
+	sender, err := offerPC.AddTrack(track)
+	require.NoError(t, err)
+	ssrc := sender.GetParameters().Encodings[0].SSRC
+
+	onTrack := make(chan struct{})
+	answerPC.OnTrack(func(remote *TrackRemote, _ *RTPReceiver) {
+		if _, _, err := remote.ReadRTP(); err == nil {
+			close(onTrack)
+		}
+	})
+	require.NoError(t, signalPair(offerPC, answerPC))
+	require.Eventually(t, func() bool {
+		assert.NoError(t, track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: 20 * time.Millisecond}))
+		select {
+		case <-onTrack:
+		default:
+			return false
+		}
+		report := answerPC.GetStats()
+		inbound := findInboundRTPStatsBySSRC(report, ssrc)
+		offerReport := offerPC.GetStats()
+		outbound := findOutboundRTPStatsBySSRC(offerReport, ssrc)
+
+		return len(inbound) == 1 && inbound[0].PacketsReceived > 0 &&
+			len(outbound) == 1 && outbound[0].PacketsSent > 0 &&
+			getSctpTransportStats(t, report).BytesReceived > 0 &&
+			getSctpTransportStats(t, offerReport).Metadata != nil
+	}, 10*time.Second, 20*time.Millisecond)
+
+	closePairNow(t, offerPC, answerPC)
+
+	report := answerPC.GetStats()
+	var iceBytesReceived uint64
+	for _, pair := range findCandidatePairStats(t, report) {
+		iceBytesReceived += pair.BytesReceived
+	}
+	assert.Positive(t, iceBytesReceived)
+	assert.NotEmpty(t, findLocalCandidateStats(report))
+	assert.NotEmpty(t, findRemoteCandidateStats(report))
+
+	inbound := findInboundRTPStatsBySSRC(report, ssrc)
+	require.Len(t, inbound, 1)
+	assert.Positive(t, inbound[0].PacketsReceived)
+	offerReport := offerPC.GetStats()
+	outbound := findOutboundRTPStatsBySSRC(offerReport, ssrc)
+	require.Len(t, outbound, 1)
+	assert.Positive(t, outbound[0].PacketsSent)
+
+	assert.Positive(t, getSctpTransportStats(t, report).BytesReceived)
+	sctpStats := getSctpTransportStats(t, offerReport)
+	require.NotNil(t, sctpStats.Metadata)
+	metadata := *sctpStats.Metadata
+	sctpStats.Metadata.MessageInterleavingEnabled = !metadata.MessageInterleavingEnabled
+	offerReport = offerPC.GetStats()
+	assert.Equal(t, &metadata, getSctpTransportStats(t, offerReport).Metadata)
+	assert.Equal(t, inbound, findInboundRTPStatsBySSRC(answerPC.GetStats(), ssrc))
+	assert.Equal(t, outbound, findOutboundRTPStatsBySSRC(offerReport, ssrc))
+}
+
 func TestUnmarshalStatsJSON_TypeFieldUnmarshalError(t *testing.T) {
 	input := []byte(`{"type":123}`)
 
