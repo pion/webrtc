@@ -7,13 +7,14 @@ package webrtc
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/pion/ice/v5"
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 )
 
 // ICEGatherer gathers local host, server reflexive and relay
@@ -291,7 +292,10 @@ func (g *ICEGatherer) miscOptions() []ice.AgentOption {
 		opts = append(opts, ice.WithIncludeLoopback())
 	}
 
-	if g.api.settingEngine.iceDisableActiveTCP {
+	// Active TCP creates host candidates outside Gather.
+	candidateTypes := g.resolveCandidateTypes()
+	excludesHost := len(candidateTypes) > 0 && !slices.Contains(candidateTypes, ice.CandidateTypeHost)
+	if g.api.settingEngine.iceDisableActiveTCP || excludesHost {
 		opts = append(opts, ice.WithDisableActiveTCP())
 	}
 
@@ -495,6 +499,11 @@ func (g *ICEGatherer) close(shouldGracefullyClose bool) error {
 	defer g.lock.Unlock()
 
 	if g.agent == nil {
+		// Closing is terminal even if no agent was ever created, otherwise a
+		// later Gather/GetLocalParameters/AddRemoteCandidate would create an
+		// agent that nothing closes.
+		g.setState(ICEGathererStateClosed)
+
 		return nil
 	}
 	if shouldGracefullyClose {

@@ -232,7 +232,11 @@ var (
 	errPeerConnStateChangeInvalid                     = errors.New("invalid state change op")
 	errPeerConnStateChangeUnhandled                   = errors.New("unhandled state change op")
 	errPeerConnSDPTypeInvalidValueSetLocalDescription = errors.New("invalid SDP type supplied to SetLocalDescription()")
-	errPeerConnRemoteDescriptionWithoutMidValue       = errors.New(
+
+	errPeerConnRemoteOfferDTLSRoleConflict = errors.New(
+		"remote offer conflicts with the configured answering DTLS role",
+	)
+	errPeerConnRemoteDescriptionWithoutMidValue = errors.New(
 		"remoteDescription contained media section without mid value",
 	)
 	errPeerConnRemoteDescriptionDuplicateMid         = errors.New("remoteDescription contained duplicate mid value")
@@ -242,6 +246,7 @@ var (
 	errPeerConnSimulcastMidRTPExtensionRequired      = errors.New("mid RTP Extensions required for Simulcast")
 	errPeerConnSimulcastStreamIDRTPExtensionRequired = errors.New("stream id RTP Extensions required for Simulcast")
 	errPeerConnSimulcastIncomingSSRCFailed           = errors.New("incoming SSRC failed Simulcast probing")
+	errPeerConnSimulcastRidNotOffered                = errors.New("answer contains a simulcast rid that was not offered")
 	errPeerConnAddTransceiverFromKindOnlyAcceptsOne  = errors.New(
 		"AddTransceiverFromKind only accepts one RTPTransceiverInit",
 	)

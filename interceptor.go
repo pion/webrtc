@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/ccfb"
@@ -378,7 +377,6 @@ func registerOpusREDCodec(mediaEngine *MediaEngine, opusPayloadType, redPayloadT
 			SDPFmtpLine: fmt.Sprintf("%d/%d", opusPayloadType, opusPayloadType),
 		},
 		PayloadType: redPayloadType,
-		statsID:     fmt.Sprintf("RTPCodec-%d", time.Now().UnixNano()),
 	}
 	mediaEngine.audioCodecs = insertCodec(mediaEngine.audioCodecs, redCodec, opusIndex)
 

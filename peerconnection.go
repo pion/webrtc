@@ -433,6 +433,11 @@ func (pc *PeerConnection) checkNegotiationNeeded() bool { //nolint:cyclop
 			return true
 		}
 
+		// rejected sections remain in subsequent descriptions,
+		if isRejectedMediaSection(mid) {
+			continue
+		}
+
 		// Step 5.3.1
 		if transceiver.Direction() == RTPTransceiverDirectionSendrecv ||
 			transceiver.Direction() == RTPTransceiverDirectionSendonly {
@@ -500,6 +505,9 @@ func (pc *PeerConnection) OnICECandidate(f func(*ICECandidate)) {
 func (pc *PeerConnection) OnICEGatheringStateChange(f func(ICEGatheringState)) {
 	pc.iceGatherer.OnStateChange(
 		func(gathererState ICEGathererState) {
+			if pc.isClosed.Load() {
+				return
+			}
 			switch gathererState {
 			case ICEGathererStateGathering:
 				f(ICEGatheringStateGathering)
@@ -580,7 +588,6 @@ func (pc *PeerConnection) SetConfiguration(configuration Configuration) error { 
 		if configuration.PeerIdentity != pc.configuration.PeerIdentity {
 			return &rtcerr.InvalidModificationError{Err: ErrModifyingPeerIdentity}
 		}
-		pc.configuration.PeerIdentity = configuration.PeerIdentity
 	}
 
 	// https://www.w3.org/TR/webrtc/#set-the-configuration (step #3.1 - #3.3)
@@ -700,7 +707,7 @@ func (pc *PeerConnection) hasLocalDescriptionChanged(desc *SessionDescription) b
 			return true
 		}
 
-		if getPeerDirection(m, desc.parsed) != t.Direction() {
+		if !isRejectedMediaSection(m) && getPeerDirection(m, desc.parsed) != t.Direction() {
 			return true
 		}
 	}
@@ -1244,6 +1251,9 @@ func (pc *PeerConnection) SetLocalDescription(desc SessionDescription) error {
 	if err := pc.setDescription(&desc, stateChangeOpSetLocal); err != nil {
 		return err
 	}
+	pc.dtlsTransport.lock.Lock()
+	pc.dtlsTransport.setLocalCertificateStats()
+	pc.dtlsTransport.lock.Unlock()
 
 	// Our own local description declares what we're willing to receive (RFC 9335 Section 4). If a
 	// renegotiation changes that declaration (for example, an answer that now includes Cryptex where
@@ -1264,6 +1274,7 @@ func (pc *PeerConnection) SetLocalDescription(desc SessionDescription) error {
 	weAnswer := desc.Type == SDPTypeAnswer
 	remoteDesc := pc.RemoteDescription()
 	if weAnswer && remoteDesc != nil {
+		pc.setRemotePayloadTypes(currentTransceivers)
 		_ = setRTPTransceiverCurrentDirection(&desc, currentTransceivers, false)
 		if err := pc.startRTPSenders(currentTransceivers); err != nil {
 			return err
@@ -1354,6 +1365,9 @@ func (pc *PeerConnection) validateRemoteDescription(desc *SessionDescription) er
 				errSDPDoesNotMatchOffer, getMidValue(media))}
 		}
 	}
+	if err := checkAnswerRids(offer.parsed, desc.parsed); err != nil {
+		return &rtcerr.InvalidAccessError{Err: err}
+	}
 
 	return nil
 }
@@ -1366,9 +1380,15 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 		return &rtcerr.InvalidStateError{Err: ErrConnectionClosed}
 	}
 
-	if _, err := desc.Unmarshal(); err != nil {
-		return err
+	if pc.configuration.PeerIdentity != "" {
+		return &rtcerr.NotSupportedError{Err: errIdentityProviderNotImplemented}
 	}
+
+	parsed, unmarshalErr := desc.Unmarshal()
+	if unmarshalErr != nil {
+		return unmarshalErr
+	}
+	desc.parsed = parsed
 
 	if err := pc.validateRemoteDescription(&desc); err != nil {
 		return err
@@ -1405,6 +1425,11 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 	if restartErr != nil {
 		return &rtcerr.OperationError{Err: restartErr}
 	}
+	if dtlsRole := pc.api.settingEngine.answeringDTLSRole; desc.Type == SDPTypeOffer &&
+		(!isRenegotiation || restartDTLS) && dtlsRole == dtlsRoleFromSDP(desc.parsed) {
+		return &rtcerr.InvalidAccessError{Err: errPeerConnRemoteOfferDTLSRoleConflict}
+	}
+
 	if err = pc.setDescription(&desc, stateChangeOpSetRemote); err != nil {
 		return err
 	}
@@ -1458,7 +1483,7 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 			if transceiver == nil {
 				transceiver, localTransceivers = satisfyTypeAndDirection(kind, direction, localTransceivers)
 			} else if direction == RTPTransceiverDirectionInactive {
-				if err = transceiver.Stop(); err != nil {
+				if err = transceiver.deactivate(); err != nil {
 					return err
 				}
 			}
@@ -1492,6 +1517,8 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 				pc.addRTPTransceiver(transceiver)
 				pc.mu.Unlock()
 
+			case transceiver.stopped.Load():
+				continue
 			case direction == RTPTransceiverDirectionRecvonly:
 				if transceiver.Direction() == RTPTransceiverDirectionSendrecv {
 					transceiver.setDirection(RTPTransceiverDirectionSendonly)
@@ -1538,6 +1565,7 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 	}
 
 	currentTransceivers := append([]*RTPTransceiver{}, pc.GetTransceivers()...)
+	pc.setRemotePayloadTypes(currentTransceivers)
 
 	if isRenegotiation { //nolint:nestif
 		if weOffer {
@@ -1606,6 +1634,29 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 	})
 
 	return nil
+}
+
+// setRemotePayloadTypes uses the current description for negotiated MIDs and the
+// pending description for MIDs that are being negotiated for the first time.
+func (pc *PeerConnection) setRemotePayloadTypes(transceivers []*RTPTransceiver) {
+	pc.mu.RLock()
+	defer pc.mu.RUnlock()
+
+	mediaByMID := make(map[string]*sdp.MediaDescription)
+	for _, desc := range []*SessionDescription{pc.pendingRemoteDescription, pc.currentRemoteDescription} {
+		if desc == nil || desc.parsed == nil {
+			continue
+		}
+		for _, media := range desc.parsed.MediaDescriptions {
+			if mid := getMidValue(media); mid != "" {
+				mediaByMID[mid] = media
+			}
+		}
+	}
+
+	for _, transceiver := range transceivers {
+		transceiver.setRemotePayloadTypes(mediaByMID[transceiver.Mid()], pc.pendingRemoteDescription != nil)
+	}
 }
 
 // bundleGroupMids returns the full list of mids in a=group:BUNDLE, in order. The first entry is the
@@ -1778,21 +1829,26 @@ func (pc *PeerConnection) cryptexModeFromSDP(parsed *sdp.SessionDescription) (sr
 			mode = srtp.CryptexModeDisabled
 		}
 	case RTPHeaderEncryptionPolicyRequire:
-		switch {
-		case !negotiatedForAllMedia:
+		if !negotiatedForAllMedia {
 			return srtp.CryptexModeDisabled, &rtcerr.InvalidAccessError{Err: ErrRTPHeaderEncryptionRequired}
-		case negotiatedForAnyMedia:
-			mode = srtp.CryptexModeRequired
-		default:
-			// This is case for data-only SDP with no session-level Cryptex attribute.
-			mode = srtp.CryptexModeDisabled
 		}
+		// An SDP with no active RTP m-line (for example, data-only SDP) is accepted without Cryptex,
+		// but must not relax the SRTP session: which m-lines are active is decided by the peer, and
+		// senders and receivers aren't stopped by a rejected or missing m-line.
+		mode = srtp.CryptexModeRequired
 	}
 
 	return mode, nil
 }
 
 func (pc *PeerConnection) configureReceiver(incoming trackDetails, receiver *RTPReceiver) {
+	// A receiver is started for a single trackDetails (see startReceiver), tracks
+	// added by configuring it a second time (e.g. for another a=ssrc in the same
+	// media section) would never get their streams and reading them would panic.
+	if len(receiver.Tracks()) != 0 {
+		return
+	}
+
 	receiver.configureReceive(trackDetailsToRTPReceiveParameters(&incoming))
 
 	// set track id and label early so they can be set as new track information
@@ -1847,6 +1903,12 @@ func setRTPTransceiverCurrentDirection(
 		_, _, hasCryptex := mediaSectionCryptexState(media, bundleTagMedia, bundleMids)
 		transceiver.setRTPHeaderEncryptionNegotiated(sessionLevelCryptex || hasCryptex)
 
+		if _, bundleOnly := media.Attribute("bundle-only"); media.MediaName.Port.Value == 0 && !bundleOnly {
+			transceiver.setCurrentDirection(RTPTransceiverDirectionInactive)
+
+			continue
+		}
+
 		direction := getPeerDirection(media, answer.parsed)
 
 		// reverse direction if it was a remote answer
@@ -1897,6 +1959,28 @@ func runIfNewReceiver(
 	}
 }
 
+func (pc *PeerConnection) incomingTrackDetails(remoteDesc *SessionDescription) []trackDetails {
+	// the remote offer can contain tracks rejected by our local answer.
+	pc.mu.RLock()
+	rejectedMids := map[string]struct{}{}
+	if local := pc.currentLocalDescription; local != nil && local.Type == SDPTypeAnswer {
+		for _, media := range local.parsed.MediaDescriptions {
+			if isRejectedMediaSection(media) {
+				rejectedMids[getMidValue(media)] = struct{}{}
+			}
+		}
+	}
+	pc.mu.RUnlock()
+
+	tracks := trackDetailsFromSDP(pc.log, remoteDesc.parsed)
+
+	return slices.DeleteFunc(tracks, func(track trackDetails) bool {
+		_, rejected := rejectedMids[track.mid]
+
+		return rejected
+	})
+}
+
 // configureRTPReceivers opens knows inbound SRTP streams from the RemoteDescription.
 //
 //nolint:cyclop
@@ -1905,10 +1989,13 @@ func (pc *PeerConnection) configureRTPReceivers(
 	remoteDesc *SessionDescription,
 	currentTransceivers []*RTPTransceiver,
 ) {
-	incomingTracks := trackDetailsFromSDP(pc.log, remoteDesc.parsed)
+	incomingTracks := pc.incomingTrackDetails(remoteDesc)
 
 	if isRenegotiation { //nolint:nestif
 		for _, transceiver := range currentTransceivers {
+			if transceiver.stopped.Load() {
+				continue
+			}
 			receiver := transceiver.Receiver()
 			if receiver == nil {
 				continue
@@ -1995,7 +2082,7 @@ func (pc *PeerConnection) configureRTPReceivers(
 
 // startRTPReceivers opens knows inbound SRTP streams from the RemoteDescription.
 func (pc *PeerConnection) startRTPReceivers(remoteDesc *SessionDescription, currentTransceivers []*RTPTransceiver) {
-	incomingTracks := trackDetailsFromSDP(pc.log, remoteDesc.parsed)
+	incomingTracks := pc.incomingTrackDetails(remoteDesc)
 	if len(incomingTracks) == 0 {
 		return
 	}
@@ -2010,7 +2097,12 @@ func (pc *PeerConnection) startRTPReceivers(remoteDesc *SessionDescription, curr
 // startRTPSenders starts all outbound RTP streams.
 func (pc *PeerConnection) startRTPSenders(currentTransceivers []*RTPTransceiver) error {
 	for _, transceiver := range currentTransceivers {
-		if sender := transceiver.Sender(); sender != nil && sender.isNegotiated() && !sender.hasSent() {
+		direction := transceiver.getCurrentDirection()
+		if direction == RTPTransceiverDirectionInactive || direction == RTPTransceiverDirectionRecvonly {
+			continue
+		}
+		if sender := transceiver.Sender(); sender != nil && sender.isNegotiated() && !sender.hasSent() &&
+			!sender.hasStopped() {
 			err := sender.Send(sender.GetParameters())
 			if err != nil {
 				return err
@@ -2248,13 +2340,25 @@ func (pc *PeerConnection) handleIncomingSSRC(rtpStream *srtp.ReadStreamSRTP, ssr
 		params.Codecs[0].RTPCodecCapability,
 		params.HeaderExtensions,
 	)
-	result, err := pc.dtlsTransport.streamsForSSRC(ssrc, *streamInfo)
-	if err != nil {
-		return err
+	probeRED := payloadTypeFEC != 0
+	var result *streamsForSSRCResult
+	if !probeRED {
+		result, err = pc.dtlsTransport.streamsForSSRC(ssrc, streamInfo, nil)
+		if err != nil {
+			return err
+		}
 	}
 
+	// Until a RTPReceiver takes ownership of the stream nothing else will unbind it
+	handedToReceiver := false
+	defer func() {
+		if result != nil && !handedToReceiver {
+			pc.api.interceptor.UnbindRemoteStream(streamInfo)
+		}
+	}()
+
 	// try to read simulcast IDs from the packet we already have
-	mid, rid, rsid, _, err := handleUnknownRTPPacket(
+	mid, rid, rsid, paddingOnly, err := handleUnknownRTPPacket(
 		b[:i], uint8(midExtensionID), //nolint:gosec // G115
 		uint8(streamIDExtensionID),       //nolint:gosec // G115
 		uint8(repairStreamIDExtensionID), //nolint:gosec // G115
@@ -2266,18 +2370,32 @@ func (pc *PeerConnection) handleIncomingSSRC(rtpStream *srtp.ReadStreamSRTP, ssr
 	peekedPackets := []*peekedPacket(nil)
 
 	// if the first packet didn't contain simuilcast IDs, then probe more packets
-	for readCount := 0; (mid == "" || (rid == "" && rsid == "")) && readCount < simulcastProbeCount; {
-		i, attributes, err := result.rtpInterceptor.Read(b, nil)
-		if err != nil {
-			return err
+	readCount := 0
+	if probeRED && !paddingOnly {
+		readCount++
+	}
+	for (mid == "" || (rid == "" && rsid == "")) && readCount < simulcastProbeCount {
+		var attributes interceptor.Attributes
+		var readErr error
+		if probeRED {
+			// Peek buffers each wire packet inside SRTP. Bind RED only after its
+			// MID is known so every buffered packet sees the scoped decoder once.
+			i, readErr = rtpStream.Peek(b)
+			wakeSRTPReadersOnEOF(rtpStream, readErr)
+		} else {
+			i, attributes, readErr = result.rtpInterceptor.Read(b, nil)
+		}
+		if readErr != nil {
+			return readErr
 		}
 
-		peekedPackets = append(peekedPackets, &peekedPacket{
-			payload:    slices.Clone(b[:i]),
-			attributes: attributes,
-		})
+		if !probeRED {
+			peekedPackets = append(peekedPackets, &peekedPacket{
+				payload:    slices.Clone(b[:i]),
+				attributes: attributes,
+			})
+		}
 
-		var paddingOnly bool
 		mid, rid, rsid, paddingOnly, err = handleUnknownRTPPacket(
 			b[:i], uint8(midExtensionID), //nolint:gosec // G115
 			uint8(streamIDExtensionID),       //nolint:gosec // G115
@@ -2291,24 +2409,57 @@ func (pc *PeerConnection) handleIncomingSSRC(rtpStream *srtp.ReadStreamSRTP, ssr
 		}
 	}
 
-	if mid != "" && (rid != "" || rsid != "") {
-		for _, t := range pc.GetTransceivers() {
-			receiver := t.Receiver()
-			if t.Mid() != mid || receiver == nil {
-				continue
-			}
-
-			if rsid != "" {
-				return receiver.receiveForRtx(SSRC(0), rsid, streamInfo, result)
-			}
-
-			_, err := receiver.receiveForRid(rid, params, streamInfo, result, peekedPackets)
-
-			return err
-		}
+	if mid == "" || (rid == "" && rsid == "") {
+		return errPeerConnSimulcastIncomingSSRCFailed
 	}
 
-	pc.api.interceptor.UnbindRemoteStream(streamInfo)
+	for _, t := range pc.GetTransceivers() {
+		receiver := t.Receiver()
+		if t.Mid() != mid || receiver == nil {
+			continue
+		}
+
+		receivedPayloadType := PayloadType(b[1] & rtpPayloadTypeBitmask)
+		payloads := receiver.remotePayloadTypes()
+		if !payloads.accepts(payloadType) || !payloads.accepts(receivedPayloadType) {
+			return ErrCodecNotFound
+		}
+		var receiverParameters RTPParameters
+		if rsid == "" {
+			receiverPayloadType := receivedPayloadType
+			if probeRED {
+				receiverPayloadType = payloadType
+			}
+			var receiverREDPayloadType PayloadType
+			receiverParameters, receiverREDPayloadType, err = receiver.getRTPParametersForStream(receiverPayloadType, payloads)
+			if err != nil {
+				return err
+			}
+			codec := receiverParameters.Codecs[0]
+			if probeRED {
+				streamInfo = createStreamInfo(
+					"", ssrc, 0, 0, codec.PayloadType, 0, receiverREDPayloadType,
+					codec.RTPCodecCapability, receiverParameters.HeaderExtensions,
+				)
+			}
+		}
+		if probeRED {
+			result, err = pc.dtlsTransport.streamsForSSRC(ssrc, streamInfo, receiver)
+			if err != nil {
+				return err
+			}
+		}
+
+		// Repair RIDs can bind RTX omitted from the receiver's codec preferences.
+		if rsid != "" {
+			err = receiver.receiveForRtx(SSRC(0), rsid, streamInfo, result)
+		} else {
+			_, err = receiver.receiveForRid(rid, receiverParameters, streamInfo, result, peekedPackets)
+		}
+		handedToReceiver = err == nil || receiver.ownsStream(streamInfo)
+
+		return err
+	}
 
 	return errPeerConnSimulcastIncomingSSRCFailed
 }
@@ -2351,7 +2502,7 @@ func (pc *PeerConnection) undeclaredRTPMediaProcessor() { //nolint:cyclop
 			return
 		}
 
-		if pc.isClosed.Load() {
+		if pc.isClosed.Load() || !pc.dtlsTransport.storeSimulcastStream(srtpReadStream, srtcpReadStream) {
 			if err = srtpReadStream.Close(); err != nil {
 				pc.log.Warnf("Failed to close RTP stream %v", err)
 			}
@@ -2361,8 +2512,6 @@ func (pc *PeerConnection) undeclaredRTPMediaProcessor() { //nolint:cyclop
 
 			continue
 		}
-
-		pc.dtlsTransport.storeSimulcastStream(srtpReadStream, srtcpReadStream)
 
 		if ssrc == 0 {
 			go pc.handleNonMediaBandwidthProbe()
@@ -2432,6 +2581,10 @@ func (pc *PeerConnection) RemoteDescription() *SessionDescription {
 func (pc *PeerConnection) AddICECandidate(candidate ICECandidateInit) error { //nolint:cyclop
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
+
+	if pc.isClosed.Load() {
+		return &rtcerr.InvalidStateError{Err: ErrConnectionClosed}
+	}
 
 	remoteDesc := pc.currentRemoteDescription
 	if pc.pendingRemoteDescription != nil {
@@ -2578,8 +2731,15 @@ func (pc *PeerConnection) AddTrack(track TrackLocal) (*RTPSender, error) {
 
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
+	answer := pc.currentRemoteDescription
+	if pc.currentLocalDescription != nil && pc.currentLocalDescription.Type == SDPTypeAnswer {
+		answer = pc.currentLocalDescription
+	}
 	for _, transceiver := range pc.rtpTransceivers {
 		if !transceiver.isSendAllowed(track.Kind()) {
+			continue
+		}
+		if answer != nil && isRejectedMediaSection(getByMid(transceiver.Mid(), answer)) {
 			continue
 		}
 
@@ -2820,19 +2980,8 @@ func (pc *PeerConnection) CreateDataChannel(label string, options *DataChannelIn
 		return nil, &rtcerr.TypeError{Err: ErrRetransmitsOrPacketLifeTime}
 	}
 
-	pc.sctpTransport.lock.Lock()
-	pc.sctpTransport.dataChannels = append(pc.sctpTransport.dataChannels, dataChannel)
-	if dataChannel.ID() != nil {
-		pc.sctpTransport.dataChannelIDsUsed[*dataChannel.ID()] = struct{}{}
-	}
-	pc.sctpTransport.dataChannelsRequested++
-	pc.sctpTransport.lock.Unlock()
-
-	// If SCTP already connected open all the channels
-	if pc.sctpTransport.State() == SCTPTransportStateConnected {
-		if err = dataChannel.open(pc.sctpTransport); err != nil {
-			return nil, err
-		}
+	if err = pc.sctpTransport.addDataChannel(dataChannel); err != nil {
+		return nil, err
 	}
 
 	pc.mu.Lock()
@@ -2988,7 +3137,9 @@ func (pc *PeerConnection) close(shouldGracefullyClose bool) error { //nolint:cyc
 
 	closeErrs = append(closeErrs, doGracefulCloseOps()...)
 
+	pc.mu.Lock()
 	pc.statsGetter = nil
+	pc.mu.Unlock()
 	cleanupStats(pc.id)
 
 	// Interceptor closes at the end to prevent Bind from being called after interceptor is closed
@@ -3013,11 +3164,10 @@ func (pc *PeerConnection) CurrentLocalDescription() *SessionDescription {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 
-	localDescription := pc.currentLocalDescription
-	iceGather := pc.iceGatherer
-	iceGatheringState := pc.ICEGatheringState()
-
-	return populateLocalCandidates(localDescription, iceGather, iceGatheringState)
+	return populateLocalCandidates(
+		pc.currentLocalDescription, pc.currentLocalDescription, pc.currentRemoteDescription,
+		pc.iceGatherer, pc.ICEGatheringState(),
+	)
 }
 
 // PendingLocalDescription represents a local description that is in the
@@ -3028,11 +3178,10 @@ func (pc *PeerConnection) PendingLocalDescription() *SessionDescription {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 
-	localDescription := pc.pendingLocalDescription
-	iceGather := pc.iceGatherer
-	iceGatheringState := pc.ICEGatheringState()
-
-	return populateLocalCandidates(localDescription, iceGather, iceGatheringState)
+	return populateLocalCandidates(
+		pc.pendingLocalDescription, pc.currentLocalDescription, pc.currentRemoteDescription,
+		pc.iceGatherer, pc.ICEGatheringState(),
+	)
 }
 
 // CurrentRemoteDescription represents the last remote description that was
@@ -3148,24 +3297,17 @@ func (pc *PeerConnection) GetStats() StatsReport {
 
 	statsCollector.Collect(stats.ID, stats)
 
-	certificates := pc.configuration.Certificates
-	for _, certificate := range certificates {
-		if err := certificate.collectStats(statsCollector); err != nil {
-			continue
-		}
-	}
+	statsGetter := pc.statsGetter
 	pc.mu.Unlock()
 
 	receivers := pc.GetReceivers()
 	for _, receiver := range receivers {
-		receiver.collectStats(statsCollector, pc.statsGetter)
+		receiver.collectStats(statsCollector, statsGetter)
 	}
 
 	for _, sender := range pc.GetSenders() {
-		sender.collectStats(statsCollector, pc.statsGetter)
+		sender.collectStats(statsCollector, statsGetter)
 	}
-
-	pc.api.mediaEngine.collectStats(statsCollector, pc.dtlsTransport.statsID)
 
 	return statsCollector.Ready()
 }
@@ -3298,6 +3440,7 @@ func (pc *PeerConnection) generateUnmatchedSDP(
 
 	return populateSDP(
 		desc,
+		true, // Initial offer.
 		dtlsFingerprints,
 		pc.api.settingEngine.sdpMediaLevelFingerprints,
 		pc.api.settingEngine.candidates.ICELite,
@@ -3346,6 +3489,11 @@ func (pc *PeerConnection) generateMatchedSDP(
 	remoteDescription := pc.currentRemoteDescription
 	if pc.pendingRemoteDescription != nil {
 		remoteDescription = pc.pendingRemoteDescription
+	}
+	// re-offers match the last answer, whichever peer generated it.
+	matchedDescription := remoteDescription
+	if includeUnmatched && pc.currentLocalDescription != nil && pc.currentLocalDescription.Type == SDPTypeAnswer {
+		matchedDescription = pc.currentLocalDescription
 	}
 	isExtmapAllowMixed := isExtMapAllowMixedSet(remoteDescription.parsed)
 	localTransceivers := append([]*RTPTransceiver{}, transceivers...)
@@ -3406,12 +3554,17 @@ func (pc *PeerConnection) generateMatchedSDP(
 			sender.setNegotiated()
 		}
 		mediaTransceivers := []*RTPTransceiver{transceiver}
+		var remoteOffer *sdp.MediaDescription
+		if !includeUnmatched {
+			remoteOffer = media
+		}
 
 		extensions, _ := rtpExtensionsFromMediaDescription(media)
 		mediaSections = append(
 			mediaSections,
 			mediaSection{
 				id:              midValue,
+				remoteOffer:     remoteOffer,
 				transceivers:    mediaTransceivers,
 				matchExtensions: extensions,
 				rids:            getRids(media),
@@ -3423,7 +3576,6 @@ func (pc *PeerConnection) generateMatchedSDP(
 	pc.sctpTransport.lock.Lock()
 	defer pc.sctpTransport.lock.Unlock()
 
-	var bundleGroup *string
 	// If we are offering also include unmatched local transceivers
 	if includeUnmatched { //nolint:nestif
 		for _, t := range localTransceivers {
@@ -3448,10 +3600,6 @@ func (pc *PeerConnection) generateMatchedSDP(
 				sctpInit: localSctpInit,
 			})
 		}
-	} else if remoteDescription != nil {
-		groupValue, _ := remoteDescription.parsed.Attribute(sdp.AttrKeyGroup)
-		groupValue = strings.TrimLeft(groupValue, "BUNDLE")
-		bundleGroup = &groupValue
 	}
 
 	dtlsFingerprints, err := certificate.GetFingerprints()
@@ -3461,6 +3609,7 @@ func (pc *PeerConnection) generateMatchedSDP(
 
 	return populateSDP(
 		desc,
+		includeUnmatched,
 		dtlsFingerprints,
 		pc.api.settingEngine.sdpMediaLevelFingerprints,
 		pc.api.settingEngine.candidates.ICELite,
@@ -3471,7 +3620,7 @@ func (pc *PeerConnection) generateMatchedSDP(
 		iceParams,
 		mediaSections,
 		pc.ICEGatheringState(),
-		bundleGroup,
+		matchedDescription.parsed,
 		pc.api.settingEngine.getSCTPMaxMessageSize(),
 		ignoreRidPauseForRecv,
 		cryptexAtSessionLevel,

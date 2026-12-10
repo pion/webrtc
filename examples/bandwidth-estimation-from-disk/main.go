@@ -15,12 +15,13 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/pion/bwe/gcc"
 	"github.com/pion/format/ivfreader"
 	"github.com/pion/interceptor"
-	"github.com/pion/interceptor/pkg/cc"
-	"github.com/pion/interceptor/pkg/gcc"
+	"github.com/pion/interceptor/pkg/rtpfb"
 	"github.com/pion/webrtc/v5"
 	"github.com/pion/webrtc/v5/pkg/media"
 )
@@ -35,7 +36,11 @@ const (
 	highFile    = "high.ivf"
 	highBitrate = 2_500_000
 
-	ivfHeaderSize = 32
+	minBitrate = 100_000
+	maxBitrate = 5_000_000
+
+	ivfHeaderSize     = 32
+	paddingPacketSize = 255
 )
 
 func main() { //nolint:gocognit,cyclop,maintidx
@@ -64,22 +69,18 @@ func main() { //nolint:gocognit,cyclop,maintidx
 
 	// Create a Congestion Controller. This analyzes inbound and outbound data and provides
 	// suggestions on how much we should be sending.
-	//
-	// Passing `nil` means we use the default Estimation Algorithm which is Google Congestion Control.
-	// You can use the other ones that Pion provides, or write your own!
-	congestionController, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
-		return gcc.NewSendSideBWE(gcc.SendSideBWEInitialBitrate(lowBitrate))
-	})
+	estimator, err := gcc.NewSendSideController(lowBitrate, minBitrate, maxBitrate)
 	if err != nil {
 		panic(err)
 	}
 
-	estimatorChan := make(chan cc.BandwidthEstimator, 1)
-	congestionController.OnNewPeerConnection(func(id string, estimator cc.BandwidthEstimator) { //nolint: revive
-		estimatorChan <- estimator
-	})
+	// The feedback interceptor matches the RTCP feedback from the receiver against the packets we sent.
+	feedbackInterceptor, err := rtpfb.NewInterceptor()
+	if err != nil {
+		panic(err)
+	}
 
-	interceptorRegistry.Add(congestionController)
+	interceptorRegistry.Add(feedbackInterceptor)
 	if err = webrtc.ConfigureTWCCHeaderExtensionSender(mediaEngine, interceptorRegistry); err != nil {
 		panic(err)
 	}
@@ -107,9 +108,6 @@ func main() { //nolint:gocognit,cyclop,maintidx
 		}
 	}()
 
-	// Wait until our Bandwidth Estimator has been created
-	estimator := <-estimatorChan
-
 	// Create a video track
 	videoTrack, err := webrtc.NewTrackLocalStaticSample(
 		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8}, "video", "pion",
@@ -125,13 +123,30 @@ func main() { //nolint:gocognit,cyclop,maintidx
 
 	// Read incoming RTCP packets
 	// Before these packets are returned they are processed by interceptors. For things
-	// like NACK this needs to be called.
+	// like NACK this needs to be called. Feedback reports are passed to the estimator.
+	var estimatedBitrate atomic.Int64
+	estimatedBitrate.Store(int64(estimator.TargetRate()))
 	go func() {
 		rtcpBuf := make([]byte, 1500)
 		for {
-			if _, _, rtcpErr := rtpSender.Read(rtcpBuf); rtcpErr != nil {
+			_, attr, rtcpErr := rtpSender.Read(rtcpBuf)
+			if rtcpErr != nil {
 				return
 			}
+
+			report, ok := attr.Get(rtpfb.CCFBAttributesKey).(rtpfb.Report)
+			if !ok {
+				continue
+			}
+
+			for _, packet := range report.PacketReports {
+				if packet.Arrived {
+					estimator.OnAck(packet.SequenceNumber, packet.Size, packet.Departure, packet.Arrival)
+				} else {
+					estimator.OnLoss()
+				}
+			}
+			estimatedBitrate.Store(int64(estimator.OnFeedback(report.Arrival, report.RTT)))
 		}
 	}()
 
@@ -195,9 +210,10 @@ func main() { //nolint:gocognit,cyclop,maintidx
 	// It is important to use a time.Ticker instead of time.Sleep because
 	// * avoids accumulating skew, just calling time.Sleep didn't compensate for the time spent parsing the data
 	// * works around latency issues with Sleep (see https://github.com/golang/go/issues/44343)
-	ticker := time.NewTicker(
-		time.Millisecond * time.Duration((float32(header.TimebaseNumerator)/float32(header.TimebaseDenominator))*1000),
+	frameDuration := time.Millisecond * time.Duration(
+		(float32(header.TimebaseNumerator)/float32(header.TimebaseDenominator))*1000,
 	)
+	ticker := time.NewTicker(frameDuration)
 	defer ticker.Stop()
 	frame := []byte{}
 	frameHeader := &ivfreader.IVFFrameHeader{}
@@ -222,7 +238,7 @@ func main() { //nolint:gocognit,cyclop,maintidx
 	}
 
 	for ; true; <-ticker.C {
-		targetBitrate := estimator.GetTargetBitrate()
+		targetBitrate := int(estimatedBitrate.Load())
 		switch {
 		// If current quality level is below target bitrate drop to level below
 		case currentQuality != 0 && targetBitrate < qualityLevels[currentQuality].bitrate:
@@ -247,6 +263,17 @@ func main() { //nolint:gocognit,cyclop,maintidx
 			currentTimestamp = frameHeader.Timestamp
 			if err = videoTrack.WriteSample(media.Sample{Data: frame, Duration: time.Second}); err != nil {
 				panic(err)
+			}
+
+			// The estimate only grows past what we send, so pad up to the next quality level to probe for it
+			if currentQuality+1 < len(qualityLevels) {
+				paddingBitrate := min(targetBitrate, qualityLevels[currentQuality+1].bitrate) - qualityLevels[currentQuality].bitrate
+				if paddingBitrate > 0 {
+					paddingPackets := float64(paddingBitrate) / 8 * frameDuration.Seconds() / paddingPacketSize
+					if err = videoTrack.GeneratePadding(uint32(paddingPackets)); err != nil {
+						panic(err)
+					}
+				}
 			}
 		// Error besides io.EOF that we dont know how to handle
 		default:

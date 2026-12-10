@@ -137,12 +137,12 @@ func handleOffer(
 		return nil, fmt.Errorf("create PeerConnection: %w", err)
 	}
 
-	iceConnectedCtx, iceConnectedCtxCancel := context.WithCancel(context.Background())
+	connectedCtx, connectedCtxCancel := context.WithCancel(context.Background())
 	disconnectCtx, disconnectCtxCancel := context.WithCancel(context.Background())
 	setupComplete := false
 	defer func() {
 		if !setupComplete {
-			iceConnectedCtxCancel()
+			connectedCtxCancel()
 			disconnectCtxCancel()
 		}
 	}()
@@ -214,13 +214,14 @@ func handleOffer(
 
 	peerConnection.OnICEConnectionStateChange(func(connectionState webrtc.ICEConnectionState) {
 		fmt.Printf("Connection State has changed %s\n", connectionState.String())
-		if connectionState == webrtc.ICEConnectionStateConnected {
-			iceConnectedCtxCancel()
-		}
 	})
 
 	peerConnection.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		fmt.Printf("Peer Connection State has changed: %s\n", state.String())
+
+		if state == webrtc.PeerConnectionStateConnected {
+			connectedCtxCancel()
+		}
 
 		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
 			disconnectCtxCancel()
@@ -228,7 +229,7 @@ func handleOffer(
 	})
 
 	go func() {
-		<-iceConnectedCtx.Done()
+		<-connectedCtx.Done()
 		stream(tracks, audioTrack, &currentTrack, switchTrack, playlistChannel, disconnectCtx)
 	}()
 

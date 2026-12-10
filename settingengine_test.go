@@ -19,7 +19,7 @@ import (
 	"github.com/pion/dtls/v4/pkg/crypto/elliptic"
 	"github.com/pion/dtls/v4/pkg/protocol/handshake"
 	"github.com/pion/ice/v5"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/net/proxy"
@@ -196,7 +196,8 @@ func TestSettingEngine_SetICETCP(t *testing.T) {
 		_ = listener.Close()
 	}()
 
-	tcpMux := NewICETCPMux(nil, listener, 8)
+	tcpMux, err := NewICETCPMux(nil, listener, 8)
+	assert.NoError(t, err)
 
 	defer func() {
 		_ = tcpMux.Close()

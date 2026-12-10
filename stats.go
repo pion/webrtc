@@ -431,7 +431,7 @@ type InboundRTPStreamStats struct {
 
 	// RemoteID is used for looking up the remote RemoteOutboundRTPStreamStats object
 	// for the same SSRC.
-	RemoteID string `json:"remoteId"`
+	RemoteID string `json:"remoteId,omitempty"`
 
 	// FramesDecoded represents the total number of frames correctly decoded for this SSRC,
 	// i.e., frames that would be displayed if no frames are dropped. Only valid for video.
@@ -651,7 +651,7 @@ type OutboundRTPStreamStats struct {
 
 	// RemoteID is used for looking up the remote RemoteInboundRTPStreamStats object
 	// for the same SSRC.
-	RemoteID string `json:"remoteId"`
+	RemoteID string `json:"remoteId,omitempty"`
 
 	// LastPacketSentTimestamp represents the timestamp at which the last packet was
 	// sent for this SSRC. This differs from timestamp, which represents the time at
@@ -841,7 +841,7 @@ type RemoteInboundRTPStreamStats struct {
 
 	// RoundTripTime is the estimated round trip time for this SSRC based on the
 	// RTCP timestamps in the RTCP Receiver Report (RR) and measured in seconds.
-	RoundTripTime float64 `json:"roundTripTime"`
+	RoundTripTime float64 `json:"roundTripTime,omitempty"`
 
 	// TotalRoundTripTime represents the cumulative sum of all round trip time measurements
 	// in seconds since the beginning of the session. The individual round trip time is calculated
@@ -943,7 +943,7 @@ type RemoteOutboundRTPStreamStats struct {
 	// The Calculation of the round trip time is defined in section 4.5. of [RFC3611].
 	// Does not exist if the latest SR does not contain the DLRR report block, or if the last RR timestamp
 	// in the DLRR report block is zero, or if the delay since last RR value in the DLRR report block is zero.
-	RoundTripTime float64 `json:"roundTripTime"`
+	RoundTripTime float64 `json:"roundTripTime,omitempty"`
 
 	// TotalRoundTripTime represents the cumulative sum of all round trip time measurements in seconds
 	// since the beginning of the session. The individual round trip time is calculated based on the DLRR
@@ -1310,11 +1310,11 @@ type TransportStats struct {
 
 	// LocalCertificateID is the ID of the CertificateStats for the local certificate.
 	// Present only if DTLS is negotiated.
-	LocalCertificateID string `json:"localCertificateId"`
+	LocalCertificateID string `json:"localCertificateId,omitempty"`
 
 	// RemoteCertificateID is the ID of the CertificateStats for the remote certificate.
 	// Present only if DTLS is negotiated.
-	RemoteCertificateID string `json:"remoteCertificateId"`
+	RemoteCertificateID string `json:"remoteCertificateId,omitempty"`
 
 	// TLSVersion is the negotiated DTLS version as four uppercase hexadecimal digits.
 	// It is omitted from JSON until DTLS negotiation completes.
@@ -1702,7 +1702,7 @@ type CertificateStats struct {
 	// IssuerCertificateID refers to the stats object that contains the next certificate
 	// in the certificate chain. If the current certificate is at the end of the chain
 	// (i.e. a self-signed certificate), this will not be set.
-	IssuerCertificateID string `json:"issuerCertificateId"`
+	IssuerCertificateID string `json:"issuerCertificateId,omitempty"`
 }
 
 func (s CertificateStats) statsMarker() {}

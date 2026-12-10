@@ -244,6 +244,11 @@ func (r *RTPSender) ReplaceTrack(track TrackLocal) error { //nolint:cyclop
 		return ErrRTPSenderNewTrackHasIncorrectEnvelope
 	}
 
+	// Stop only unbinds once, a track bound after it would never be released
+	if track != nil && r.hasStopped() {
+		return errRTPSenderStopped
+	}
+
 	var replacedTrack TrackLocal
 	var context *baseTrackLocalContext
 	for _, e := range r.trackEncodings {
@@ -281,9 +286,10 @@ func (r *RTPSender) ReplaceTrack(track TrackLocal) error { //nolint:cyclop
 		rtcpInterceptor: context.RTCPReader(),
 	})
 	if err != nil {
-		// Re-bind the original track
-		if _, reBindErr := replacedTrack.Bind(context); reBindErr != nil {
-			return reBindErr
+		if replacedTrack != nil {
+			if _, reBindErr := replacedTrack.Bind(context); reBindErr != nil {
+				return reBindErr
+			}
 		}
 
 		return err
@@ -309,6 +315,9 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 		return errRTPSenderSendAlreadyCalled
 	case r.trackEncodings[0].track == nil:
 		return errRTPSenderTrackRemoved
+	case r.hasStopped():
+		// Stop only unbinds once, a track bound after it would never be released
+		return errRTPSenderStopped
 	}
 
 	for idx := range r.trackEncodings {
@@ -478,17 +487,19 @@ func (r *RTPSender) SetReadDeadline(t time.Time) error {
 // will block before returning. 0 is forever.
 func (r *RTPSender) SetReadDeadlineSimulcast(deadline time.Time, rid string) error {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-
 	for _, t := range r.trackEncodings {
 		if t.track != nil && t.track.RID() == rid {
-			if t.srtpStream == nil {
+			stream := t.srtpStream
+			r.mu.RUnlock()
+
+			if stream == nil {
 				return errRTPSenderSendNotCalled
 			}
 
-			return t.srtpStream.SetReadDeadline(deadline)
+			return stream.SetReadDeadline(deadline)
 		}
 	}
+	r.mu.RUnlock()
 
 	return fmt.Errorf("%w: %s", errRTPSenderNoTrackForRID, rid)
 }
@@ -524,19 +535,63 @@ func (r *RTPSender) collectStats(collector *statsReportCollector, statsGetter st
 			TransportID: r.transport.statsID,
 		}
 		if codecs := trackEncoding.context.params.Codecs; len(codecs) > 0 {
-			outboundStats.CodecID = codecs[0].statsID
+			outboundStats.CodecID = fmt.Sprintf("OutboundCodec%d", codecs[0].PayloadType)
+			codecs[0].collectStats(collector, outboundStats.CodecID, now, r.transport.statsID)
 		}
-		if stats := statsGetter.Get(uint32(trackEncoding.ssrc)); stats != nil {
-			outboundStats.PacketsSent = stats.OutboundRTPStreamStats.PacketsSent
-			outboundStats.BytesSent = stats.OutboundRTPStreamStats.BytesSent
-			outboundStats.HeaderBytesSent = stats.OutboundRTPStreamStats.HeaderBytesSent
-			outboundStats.NACKCount = stats.OutboundRTPStreamStats.NACKCount
-			outboundStats.FIRCount = stats.OutboundRTPStreamStats.FIRCount
-			outboundStats.PLICount = stats.OutboundRTPStreamStats.PLICount
+		stats := statsGetter.Get(uint32(trackEncoding.ssrc))
+		populateOutboundStats(&outboundStats, stats)
+
+		if remoteStats, ok := newRemoteInboundRTPStreamStats(outboundStats, stats); ok {
+			outboundStats.RemoteID = remoteStats.ID
+			collector.Collecting()
+			collector.Collect(remoteStats.ID, remoteStats)
 		}
 
 		collector.Collect(outboundStats.ID, outboundStats)
 	}
+}
+
+func populateOutboundStats(outboundStats *OutboundRTPStreamStats, stats *stats.Stats) {
+	if stats == nil {
+		return
+	}
+
+	outboundStats.PacketsSent = stats.OutboundRTPStreamStats.PacketsSent
+	outboundStats.BytesSent = stats.OutboundRTPStreamStats.BytesSent
+	outboundStats.HeaderBytesSent = stats.OutboundRTPStreamStats.HeaderBytesSent
+	outboundStats.NACKCount = stats.OutboundRTPStreamStats.NACKCount
+	outboundStats.FIRCount = stats.OutboundRTPStreamStats.FIRCount
+	outboundStats.PLICount = stats.OutboundRTPStreamStats.PLICount
+}
+
+func newRemoteInboundRTPStreamStats(
+	outboundStats OutboundRTPStreamStats, stats *stats.Stats,
+) (RemoteInboundRTPStreamStats, bool) {
+	if stats == nil {
+		return RemoteInboundRTPStreamStats{}, false
+	}
+	remote := stats.RemoteInboundRTPStreamStats
+	if remote.PacketsReceived == 0 && remote.RoundTripTimeMeasurements == 0 {
+		return RemoteInboundRTPStreamStats{}, false
+	}
+
+	return RemoteInboundRTPStreamStats{
+		Timestamp:                 outboundStats.Timestamp,
+		Type:                      StatsTypeRemoteInboundRTP,
+		ID:                        fmt.Sprintf("remote-inbound-rtp-%d", uint32(outboundStats.SSRC)),
+		SSRC:                      outboundStats.SSRC,
+		Kind:                      outboundStats.Kind,
+		TransportID:               outboundStats.TransportID,
+		CodecID:                   outboundStats.CodecID,
+		PacketsReceived:           remote.PacketsReceived,
+		PacketsLost:               remote.PacketsLost,
+		Jitter:                    remote.Jitter,
+		LocalID:                   outboundStats.ID,
+		RoundTripTime:             remote.RoundTripTime.Seconds(),
+		TotalRoundTripTime:        remote.TotalRoundTripTime.Seconds(),
+		FractionLost:              remote.FractionLost,
+		RoundTripTimeMeasurements: remote.RoundTripTimeMeasurements,
+	}, true
 }
 
 // hasSent tells if data has been ever sent for this instance.

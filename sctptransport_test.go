@@ -24,14 +24,11 @@ import (
 func TestGenerateDataChannelID(t *testing.T) {
 	sctpTransportWithChannels := func(ids []uint16) *SCTPTransport {
 		ret := &SCTPTransport{
-			dataChannels:       []*DataChannel{},
-			dataChannelIDsUsed: make(map[uint16]struct{}),
+			dataChannelIDsUsed: make(map[uint16]dataChannelStreamOwner),
 		}
 
-		for i := range ids {
-			id := ids[i]
-			ret.dataChannels = append(ret.dataChannels, &DataChannel{id: &id})
-			ret.dataChannelIDsUsed[id] = struct{}{}
+		for _, id := range ids {
+			ret.dataChannelIDsUsed[id] = dataChannelStreamOwner{}
 		}
 
 		return ret
@@ -54,11 +51,9 @@ func TestGenerateDataChannelID(t *testing.T) {
 		{DTLSRoleServer, sctpTransportWithChannels([]uint16{1, 5}), 3},
 	}
 	for _, testCase := range testCases {
-		idPtr := new(uint16)
-		err := testCase.s.generateAndSetDataChannelID(testCase.role, &idPtr)
+		id, err := testCase.s.nextDataChannelID(testCase.role)
 		assert.NoError(t, err, "failed to generate data channel id")
-		assert.Equal(t, testCase.result, *idPtr)
-		assert.Contains(t, testCase.s.dataChannelIDsUsed, *idPtr, "expected new id to be added to the map")
+		assert.Equal(t, testCase.result, id)
 	}
 }
 
@@ -191,6 +186,7 @@ func TestSCTPTransportStartContextCancelAfterConnected(t *testing.T) {
 	n, err := receiver.Read(buf)
 	require.NoError(t, err)
 	assert.Equal(t, message, buf[:n])
+	require.NoError(t, receiver.SetReadDeadline(time.Time{}))
 	assert.Equal(t, SCTPTransportStateConnected, stackA.sctp.State())
 }
 
@@ -499,6 +495,8 @@ func TestSCTPTransportOutOfBandNegotiatedDataChannelDetach(t *testing.T) { //nol
 				n, err1 := dc1.dataChannel.Read(buf)
 				assert.NoError(t, err1)
 				assert.Equal(t, "hello", string(buf[:n]), "invalid read")
+				// The deadline's goroutine otherwise outlives this test.
+				assert.NoError(t, dc1.dataChannel.SetReadDeadline(time.Time{}))
 			}()
 			go func() {
 				defer wg.Done()

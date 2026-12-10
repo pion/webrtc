@@ -18,10 +18,10 @@ import (
 
 	"github.com/pion/ice/v5"
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5/test"
 	"github.com/pion/transport/v5/vnet"
-	"github.com/pion/turn/v5"
+	"github.com/pion/turn/v6"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -86,7 +86,8 @@ func TestICEGatherer_UDPMuxSrflx(t *testing.T) {
 
 	muxConn, err := listenConfig.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
 	require.NoError(t, err)
-	mux := NewICEUniversalUDPMux(nil, muxConn, 0)
+	mux, err := NewICEUniversalUDPMux(nil, muxConn, 0)
+	require.NoError(t, err)
 	defer func() { assert.NoError(t, mux.Close()) }()
 
 	se := SettingEngine{}
@@ -1327,10 +1328,15 @@ func TestICEGatherer_DisableActiveTCP(t *testing.T) { //nolint:cyclop
 			assert.NoError(t, err)
 			assert.NoError(t, agent.AddRemoteCandidate(c))
 
+			timeout := 3 * time.Second
+			if tt.disableActive {
+				timeout = 500 * time.Millisecond
+			}
+
 			select {
 			case <-accepted:
 				assert.False(t, tt.disableActive, "active TCP dialed despite being disabled")
-			case <-time.After(3 * time.Second):
+			case <-time.After(timeout):
 				assert.True(t, tt.disableActive, "expected active TCP dial when enabled")
 			}
 		})

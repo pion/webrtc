@@ -20,7 +20,7 @@ import (
 	"github.com/pion/dtls/v4/pkg/protocol/handshake"
 	"github.com/pion/ice/v5"
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5"
 	"github.com/pion/transport/v5/packetio"
 	"golang.org/x/net/proxy"
@@ -389,6 +389,8 @@ func (e *SettingEngine) SetIncludeLoopbackCandidate(include bool) {
 // DTLSRolePassive:
 //
 //	Act as DTLS Server, wait for ClientHello
+//
+// Offers that require the opposite local role are rejected.
 func (e *SettingEngine) SetAnsweringDTLSRole(role DTLSRole) error {
 	if role != DTLSRoleClient && role != DTLSRoleServer {
 		return errSettingEngineSetAnsweringDTLSRole
@@ -548,7 +550,8 @@ func (e *SettingEngine) SetDTLSMaxVersion(version protocol.Version) {
 	e.dtls.maxVersion = version
 }
 
-// SetDTLSRetransmissionInterval sets the retranmission interval for DTLS.
+// SetDTLSRetransmissionInterval sets the initial DTLS handshake retransmission interval.
+// A non-positive interval uses the WebRTC default of 400 ms.
 func (e *SettingEngine) SetDTLSRetransmissionInterval(interval time.Duration) {
 	e.dtls.retransmissionInterval = interval
 }
@@ -591,6 +594,7 @@ func (e *SettingEngine) SetDTLSExtendedMasterSecret(extendedMasterSecret dtls.Ex
 }
 
 // SetDTLSClientAuth sets the client auth type for DTLS.
+// WebRTC requires a peer certificate even when DTLS client auth is optional.
 func (e *SettingEngine) SetDTLSClientAuth(clientAuth dtls.ClientAuthType) {
 	e.dtls.clientAuth = &clientAuth
 }

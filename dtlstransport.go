@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,7 @@ type DTLSTransport struct {
 	certificates          []Certificate
 	remoteParameters      DTLSParameters
 	remoteCertificate     []byte
+	remoteCertificates    [][]byte
 	state                 DTLSTransportState
 	srtpProtectionProfile srtp.ProtectionProfile
 	tlsVersion            string
@@ -52,6 +54,9 @@ type DTLSTransport struct {
 	srtpCipher            string
 	localCryptexMode      srtp.CryptexMode // outbound (send) Cryptex mode
 	remoteCryptexMode     srtp.CryptexMode // inbound (receive) Cryptex mode
+
+	localCertificateStats  CertificateStats
+	remoteCertificateStats []CertificateStats
 
 	onStateChangeHandler         func(DTLSTransportState)
 	internalOnStateChangeHandler func(DTLSTransportState)
@@ -99,6 +104,8 @@ func (r *srtpRTPReader) Read(in []byte, attributes interceptor.Attributes) (int,
 
 	stream, err := r.readStream.NextStream()
 	if err != nil {
+		wakeSRTPReadersOnEOF(r.readStream, err)
+
 		return 0, attributes, err
 	}
 	if repair := r.repair.Load(); repair != nil && stream == repair.readStream {
@@ -106,6 +113,14 @@ func (r *srtpRTPReader) Read(in []byte, attributes interceptor.Attributes) (int,
 	}
 
 	return r.interceptor.Read(in, attributes)
+}
+
+func wakeSRTPReadersOnEOF(stream *srtp.ReadStreamSRTP, err error) {
+	if errors.Is(err, io.EOF) {
+		// A closed SRTP stream can have multiple readers. Expiring its deadline
+		// wakes readers still blocked on it.
+		_ = stream.SetReadDeadline(time.Now())
+	}
 }
 
 // NewDTLSTransport creates a new DTLSTransport.
@@ -153,15 +168,21 @@ func (t *DTLSTransport) ICETransport() *ICETransport {
 	return t.iceTransport
 }
 
-// onStateChange requires the caller holds the lock.
+// onStateChange notifies handlers after the state has been published.
 func (t *DTLSTransport) onStateChange(state DTLSTransportState) {
-	t.state = state
-	handler := t.onStateChangeHandler
+	t.lock.RLock()
+	current := t.state
+	handler, internalHandler := t.onStateChangeHandler, t.internalOnStateChangeHandler
+	t.lock.RUnlock()
+
+	if current != state {
+		return
+	}
 	if handler != nil {
 		handler(state)
 	}
-	if handler := t.internalOnStateChangeHandler; handler != nil {
-		handler(state)
+	if internalHandler != nil && t.State() == state {
+		internalHandler(state)
 	}
 }
 
@@ -427,10 +448,17 @@ func (t *DTLSTransport) start(
 		t.srtpEndpoint = t.iceTransport.newEndpoint(iceEndpointSRTP)
 		t.srtcpEndpoint = t.iceTransport.newEndpoint(iceEndpointSRTCP)
 	}
-	t.remoteParameters, t.remoteCertificate = remoteParameters, nil
+	t.remoteParameters, t.remoteCertificate, t.remoteCertificates = remoteParameters, nil, nil
+	t.remoteCertificateStats = nil
+	t.setLocalCertificateStats()
 	conn, cert, role := t.conn, t.certificates[0], t.roleLocked()
-	t.onStateChange(DTLSTransportStateConnecting)
+	t.state = DTLSTransportStateConnecting
 	t.lock.Unlock()
+
+	t.onStateChange(DTLSTransportStateConnecting)
+	if t.State() != DTLSTransportStateConnecting {
+		return io.ErrClosedPipe
+	}
 
 	ctx := context.Background()
 	if newContext != nil {
@@ -476,14 +504,19 @@ func (t *DTLSTransport) start(
 				go func() {
 					<-startFinished.Done()
 					t.lock.Lock()
-					defer t.lock.Unlock()
-					if t.state == DTLSTransportStateConnected {
-						state := DTLSTransportStateClosed
-						if err != nil && !errors.Is(err, dtls.ErrConnClosed) && !errors.Is(err, io.EOF) {
-							state = DTLSTransportStateFailed
-						}
-						t.onStateChange(state)
+					if t.state != DTLSTransportStateConnected || t.conn != conn {
+						t.lock.Unlock()
+
+						return
 					}
+					state := DTLSTransportStateClosed
+					if err != nil && !errors.Is(err, dtls.ErrConnClosed) && !errors.Is(err, io.EOF) {
+						state = DTLSTransportStateFailed
+					}
+					t.state = state
+					t.lock.Unlock()
+
+					t.onStateChange(state)
 				}()
 			},
 		})
@@ -504,7 +537,14 @@ func (t *DTLSTransport) start(
 }
 
 func (t *DTLSTransport) dtlsSharedOptions(certificate tls.Certificate) []dtls.Option {
+	retransmissionInterval := t.api.settingEngine.dtls.retransmissionInterval
+	if retransmissionInterval <= 0 {
+		// RFC 9147 recommends 400 ms for DTLS-SRTP: https://www.rfc-editor.org/rfc/rfc9147.html#section-5.8.2
+		retransmissionInterval = 400 * time.Millisecond
+	}
+
 	sharedOpts := []dtls.Option{
+		dtls.WithFlightInterval(retransmissionInterval),
 		dtls.WithMinVersion(cmp.Or(t.api.settingEngine.dtls.minVersion, protocol.Version1_2)),
 		dtls.WithMaxVersion(cmp.Or(t.api.settingEngine.dtls.maxVersion, protocol.Version1_3)),
 		dtls.WithCertificates(certificate),
@@ -519,13 +559,6 @@ func (t *DTLSTransport) dtlsSharedOptions(certificate tls.Certificate) []dtls.Op
 		sharedOpts = append(
 			sharedOpts,
 			dtls.WithCustomCipherSuites(t.api.settingEngine.dtls.customCipherSuites),
-		)
-	}
-
-	if t.api.settingEngine.dtls.retransmissionInterval > 0 {
-		sharedOpts = append(
-			sharedOpts,
-			dtls.WithFlightInterval(t.api.settingEngine.dtls.retransmissionInterval),
 		)
 	}
 
@@ -584,18 +617,23 @@ func (t *DTLSTransport) verifyPeerCertificateFunc() func([][]byte, [][]*x509.Cer
 
 		t.lock.Lock()
 		defer t.lock.Unlock()
-		t.remoteCertificate = rawCerts[0]
 
 		if t.api.settingEngine.disableCertificateFingerprintVerification {
+			t.remoteCertificate, t.remoteCertificates = rawCerts[0], rawCerts
+
 			return nil
 		}
 
-		parsedRemoteCert, err := x509.ParseCertificate(t.remoteCertificate)
+		parsedRemoteCert, err := x509.ParseCertificate(rawCerts[0])
 		if err != nil {
 			return err
 		}
+		if err = t.validateFingerPrint(parsedRemoteCert); err != nil {
+			return err
+		}
+		t.remoteCertificate, t.remoteCertificates = rawCerts[0], rawCerts
 
-		return t.validateFingerPrint(parsedRemoteCert)
+		return nil
 	}
 }
 
@@ -684,19 +722,26 @@ func (t *DTLSTransport) completeStart(dtlsConn *dtls.DetachedConn) error {
 	srtpProtectionProfile, err := srtpProtectionProfileFromDTLSConn(dtlsConn)
 
 	t.lock.Lock()
-	defer t.lock.Unlock()
+	if t.state != DTLSTransportStateConnecting {
+		t.lock.Unlock()
 
-	if t.state == DTLSTransportStateClosed {
 		return io.ErrClosedPipe
 	}
 	connState, ok := dtlsConn.ConnectionState()
 	if !ok { // never fire in practice.
+		t.lock.Unlock()
+
 		return fmt.Errorf("%w: Failed to get DTLS ConnectionState", errDtlsKeyExtractionFailed)
 	}
 	t.tlsVersion = fmt.Sprintf("%04X", connState.NegotiatedVersion())
 	t.dtlsCipher = connState.CipherSuiteID.String()
 	t.srtpCipher = ""
+	if err == nil && len(t.remoteCertificate) == 0 {
+		err = errNoRemoteCertificate
+	}
 	if err != nil {
+		t.lock.Unlock()
+
 		return err
 	}
 	t.srtpProtectionProfile = srtpProtectionProfile
@@ -705,22 +750,55 @@ func (t *DTLSTransport) completeStart(dtlsConn *dtls.DetachedConn) error {
 	t.srtpCanStart = true
 	if t.srtpWanted {
 		if err = t.startSRTP(&connState); err != nil {
+			t.lock.Unlock()
+
 			return err
 		}
 	}
+	t.setRemoteCertificateStats()
+	t.state = DTLSTransportStateConnected
+	t.lock.Unlock()
 	t.onStateChange(DTLSTransportStateConnected)
 
 	return nil
+}
+
+// setLocalCertificateStats requires the caller holds the lock.
+func (t *DTLSTransport) setLocalCertificateStats() {
+	t.localCertificateStats, _ = newCertificateStats(t.certificates[0].x509Cert)
+}
+
+// setRemoteCertificateStats requires the caller holds the lock.
+func (t *DTLSTransport) setRemoteCertificateStats() {
+	issuerID := ""
+	for _, der := range slices.Backward(t.remoteCertificates) {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			continue
+		}
+		remoteStats, err := newCertificateStats(cert)
+		if err != nil {
+			continue
+		}
+		remoteStats.IssuerCertificateID = issuerID
+		issuerID = remoteStats.ID
+		t.remoteCertificateStats = append(t.remoteCertificateStats, remoteStats)
+	}
+	slices.Reverse(t.remoteCertificateStats)
 }
 
 func (t *DTLSTransport) failStart(err error) error {
 	t.lock.Lock()
 	conn := t.conn
 	t.conn, t.dtlsConn = nil, nil
-	if t.state != DTLSTransportStateClosed {
-		t.onStateChange(DTLSTransportStateFailed)
+	notify := t.state != DTLSTransportStateClosed
+	if notify {
+		t.state = DTLSTransportStateFailed
 	}
 	t.lock.Unlock()
+	if notify {
+		t.onStateChange(DTLSTransportStateFailed)
+	}
 	if conn != nil {
 		_ = conn.Close()
 	}
@@ -758,7 +836,8 @@ func (t *DTLSTransport) Stop() error {
 	conn := t.conn
 	simulcastStreams := t.simulcastStreams
 	t.simulcastStreams = nil
-	t.onStateChange(DTLSTransportStateClosed)
+	notify := t.state != DTLSTransportStateClosed
+	t.state = DTLSTransportStateClosed
 	t.lock.Unlock()
 	if t.iceTransport != nil {
 		t.iceTransport.notifyConnectionChanged()
@@ -782,9 +861,12 @@ func (t *DTLSTransport) Stop() error {
 
 	if conn != nil {
 		// dtls connection may be closed on sctp close.
-		if err := conn.Close(); err != nil && !errors.Is(err, dtls.ErrConnClosed) {
+		if err := conn.Close(); !errors.Is(err, dtls.ErrConnClosed) {
 			closeErrs = append(closeErrs, err)
 		}
+	}
+	if notify {
+		t.onStateChange(DTLSTransportStateClosed)
 	}
 
 	return errors.Join(closeErrs...)
@@ -818,19 +900,38 @@ func (t *DTLSTransport) ensureICEConn() error {
 	return nil
 }
 
+// storeSimulcastStream keeps the streams so that Stop can close them.
+// It returns false if the transport has already stopped.
 func (t *DTLSTransport) storeSimulcastStream(
 	srtpReadStream *srtp.ReadStreamSRTP,
 	srtcpReadStream *srtp.ReadStreamSRTCP,
-) {
+) bool {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
+	if t.state == DTLSTransportStateClosed {
+		return false
+	}
+
 	t.simulcastStreams = append(t.simulcastStreams, simulcastStreamPair{srtpReadStream, srtcpReadStream})
+
+	return true
+}
+
+// removeSimulcastStream forgets the streams after the RTPReceiver that used them has closed them.
+func (t *DTLSTransport) removeSimulcastStream(srtpReadStream *srtp.ReadStreamSRTP) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	t.simulcastStreams = slices.DeleteFunc(t.simulcastStreams, func(pair simulcastStreamPair) bool {
+		return pair.srtp == srtpReadStream
+	})
 }
 
 func (t *DTLSTransport) streamsForSSRC(
 	ssrc SSRC,
-	streamInfo interceptor.StreamInfo,
+	streamInfo *interceptor.StreamInfo,
+	receiver *RTPReceiver,
 ) (*streamsForSSRCResult, error) {
 	if err := t.wantSRTP(); err != nil {
 		return nil, err
@@ -841,6 +942,16 @@ func (t *DTLSTransport) streamsForSSRC(
 	}
 
 	rtpReadStream, err := srtpSession.OpenReadStream(uint32(ssrc))
+	if err != nil {
+		return nil, err
+	}
+
+	srtcpSession, err := t.getSRTCPSession()
+	if err != nil {
+		return nil, err
+	}
+
+	rtcpReadStream, err := srtcpSession.OpenReadStream(uint32(ssrc))
 	if err != nil {
 		return nil, err
 	}
@@ -856,23 +967,21 @@ func (t *DTLSTransport) streamsForSSRC(
 		// after it has delivered any buffered recovery packets.
 		source = rtpReadStream
 	}
-	rtpReader.interceptor = t.api.interceptor.BindRemoteStream(&streamInfo, interceptor.RTPReaderFunc(
-		func(in []byte, attributes interceptor.Attributes) (int, interceptor.Attributes, error) {
+	rtpReader.interceptor = t.api.interceptor.BindRemoteStream(streamInfo, interceptor.RTPReaderFunc(
+		func(in []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
 			n, readErr := source.Read(in)
+			wakeSRTPReadersOnEOF(rtpReadStream, readErr)
+			if readErr == nil && rtpReader.isOpusRED && receiver != nil && n >= 2 {
+				// Validate the wire payload before RED can turn it into an allowed
+				// Opus payload. Load the current snapshot for renegotiation updates.
+				if !receiver.remotePayloadTypes().accepts(PayloadType(in[1] & rtpPayloadTypeBitmask)) {
+					return 0, a, ErrCodecNotFound
+				}
+			}
 
-			return n, attributes, readErr
+			return n, a, readErr
 		},
 	))
-
-	srtcpSession, err := t.getSRTCPSession()
-	if err != nil {
-		return nil, err
-	}
-
-	rtcpReadStream, err := srtcpSession.OpenReadStream(uint32(ssrc))
-	if err != nil {
-		return nil, err
-	}
 
 	rtcpInterceptor := t.api.interceptor.BindRTCPReader(interceptor.RTCPReaderFunc(
 		func(in []byte, a interceptor.Attributes) (n int, attributes interceptor.Attributes, err error) {
@@ -959,6 +1068,12 @@ func (t *DTLSTransport) rtpHeaderEncryptionNegotiated() bool {
 
 // Stats reports statistics for the DTLSTransport and its underlying ICETransport.
 func (t *DTLSTransport) Stats() TransportStats {
+	stats, _ := t.stats()
+
+	return stats
+}
+
+func (t *DTLSTransport) stats() (TransportStats, []CertificateStats) {
 	t.lock.RLock()
 	stats := TransportStats{
 		Timestamp:  statsTimestampNow(),
@@ -969,20 +1084,41 @@ func (t *DTLSTransport) Stats() TransportStats {
 		DTLSCipher: t.dtlsCipher,
 		SRTPCipher: t.srtpCipher,
 	}
+	var certificateStats []CertificateStats
+	if t.localCertificateStats.ID != "" {
+		stats.LocalCertificateID = t.localCertificateStats.ID
+		certificateStats = append(certificateStats, t.localCertificateStats)
+	}
+	if len(t.remoteCertificateStats) > 0 {
+		stats.RemoteCertificateID = t.remoteCertificateStats[0].ID
+		certificateStats = append(certificateStats, t.remoteCertificateStats...)
+	}
 	iceTransport := t.iceTransport
 	t.lock.RUnlock()
+
+	for i := range certificateStats {
+		certificateStats[i].Timestamp = stats.Timestamp
+	}
 
 	if iceTransport != nil {
 		stats.ICERole = iceTransport.Role()
 		stats.ICEState = iceTransport.State()
 		stats.BytesSent, stats.BytesReceived = iceTransport.byteCounts()
+		if pair, err := iceTransport.GetSelectedCandidatePair(); err == nil && pair != nil {
+			stats.SelectedCandidatePairID = pair.statsID
+		}
 	}
 
-	return stats
+	return stats, certificateStats
 }
 
 func (t *DTLSTransport) collectStats(collector *statsReportCollector) {
 	collector.Collecting()
-	stats := t.Stats()
+	stats, certificateStats := t.stats()
 	collector.Collect(stats.ID, stats)
+
+	for _, certStats := range certificateStats {
+		collector.Collecting()
+		collector.Collect(certStats.ID, certStats)
+	}
 }

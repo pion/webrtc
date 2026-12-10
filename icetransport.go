@@ -64,7 +64,9 @@ type ICETransport struct {
 // GetSelectedCandidatePair returns the selected candidate pair on which packets are sent
 // if there is no selected pair nil is returned.
 func (t *ICETransport) GetSelectedCandidatePair() (*ICECandidatePair, error) {
+	t.lock.RLock()
 	agent := t.gatherer.getAgent()
+	t.lock.RUnlock()
 	if agent == nil {
 		return nil, nil //nolint:nilnil
 	}
@@ -90,7 +92,11 @@ func (t *ICETransport) GetSelectedCandidatePair() (*ICECandidatePair, error) {
 // GetSelectedCandidatePairStats returns the selected candidate pair stats on which packets are sent
 // if there is no selected pair empty stats, false is returned to indicate stats not available.
 func (t *ICETransport) GetSelectedCandidatePairStats() (ICECandidatePairStats, bool) {
-	return t.gatherer.getSelectedCandidatePairStats()
+	t.lock.RLock()
+	gatherer := t.gatherer
+	t.lock.RUnlock()
+
+	return gatherer.getSelectedCandidatePairStats()
 }
 
 // NewICETransport creates a new NewICETransport.

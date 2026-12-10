@@ -29,7 +29,7 @@ type ICEUDPMux interface {
 
 // NewICETCPMux creates a new instance of ice.TCPMuxDefault. It enables use of
 // passive ICE TCP candidates.
-func NewICETCPMux(logger logging.LeveledLogger, listener net.Listener, readBufferSize int) ICETCPMux {
+func NewICETCPMux(logger logging.LeveledLogger, listener net.Listener, readBufferSize int) (ICETCPMux, error) {
 	return ice.NewTCPMuxDefault(ice.TCPMuxParams{
 		Listener:        listener,
 		Logger:          logger,
@@ -40,7 +40,7 @@ func NewICETCPMux(logger logging.LeveledLogger, listener net.Listener, readBuffe
 
 // NewICEUDPMux creates a new instance of ice.UDPMuxDefault. It allows many PeerConnections to be served
 // by a single UDP Port.
-func NewICEUDPMux(logger logging.LeveledLogger, udpConn net.PacketConn) ICEUDPMux {
+func NewICEUDPMux(logger logging.LeveledLogger, udpConn net.PacketConn) (ICEUDPMux, error) {
 	return ice.NewUDPMuxDefault(ice.UDPMuxParams{
 		UDPConn: udpConn,
 		Logger:  logger,
@@ -58,7 +58,7 @@ func NewICEUniversalUDPMux(
 	logger logging.LeveledLogger,
 	udpConn net.PacketConn,
 	xorMappedAddrCacheTTL time.Duration,
-) ice.UniversalUDPMux {
+) (ice.UniversalUDPMux, error) {
 	return ice.NewUniversalUDPMuxDefault(ice.UniversalUDPMuxParams{
 		Logger:                logger,
 		UDPConn:               udpConn,
