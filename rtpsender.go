@@ -521,14 +521,18 @@ func (r *RTPSender) collectStats(collector *statsReportCollector, statsGetter st
 		collector.Collecting()
 
 		outboundStats := OutboundRTPStreamStats{
-			Mid:         mid,
-			Rid:         trackEncoding.track.RID(),
-			Timestamp:   now,
-			Type:        StatsTypeOutboundRTP,
-			ID:          fmt.Sprintf("outbound-rtp-%d", uint32(trackEncoding.ssrc)),
-			SSRC:        trackEncoding.ssrc,
-			Kind:        r.kind.String(),
-			TransportID: r.transport.statsID,
+			SentRTPStreamStats: SentRTPStreamStats{
+				RTPStreamStats: RTPStreamStats{
+					Timestamp:   now,
+					Type:        StatsTypeOutboundRTP,
+					ID:          fmt.Sprintf("outbound-rtp-%d", uint32(trackEncoding.ssrc)),
+					SSRC:        trackEncoding.ssrc,
+					Kind:        r.kind.String(),
+					TransportID: r.transport.statsID,
+				},
+			},
+			Mid: mid,
+			Rid: trackEncoding.track.RID(),
 		}
 		if codecs := trackEncoding.context.params.Codecs; len(codecs) > 0 {
 			outboundStats.CodecID = fmt.Sprintf("OutboundCodec%d", codecs[0].PayloadType)
@@ -572,16 +576,20 @@ func newRemoteInboundRTPStreamStats(
 	}
 
 	return RemoteInboundRTPStreamStats{
-		Timestamp:                 outboundStats.Timestamp,
-		Type:                      StatsTypeRemoteInboundRTP,
-		ID:                        fmt.Sprintf("remote-inbound-rtp-%d", uint32(outboundStats.SSRC)),
-		SSRC:                      outboundStats.SSRC,
-		Kind:                      outboundStats.Kind,
-		TransportID:               outboundStats.TransportID,
-		CodecID:                   outboundStats.CodecID,
-		PacketsReceived:           remote.PacketsReceived,
-		PacketsLost:               remote.PacketsLost,
-		Jitter:                    remote.Jitter,
+		ReceivedRTPStreamStats: ReceivedRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Timestamp:   outboundStats.Timestamp,
+				Type:        StatsTypeRemoteInboundRTP,
+				ID:          fmt.Sprintf("remote-inbound-rtp-%d", uint32(outboundStats.SSRC)),
+				SSRC:        outboundStats.SSRC,
+				Kind:        outboundStats.Kind,
+				TransportID: outboundStats.TransportID,
+				CodecID:     outboundStats.CodecID,
+			},
+			PacketsReceived: remote.PacketsReceived,
+			PacketsLost:     remote.PacketsLost,
+			Jitter:          remote.Jitter,
+		},
 		LocalID:                   outboundStats.ID,
 		RoundTripTime:             remote.RoundTripTime.Seconds(),
 		TotalRoundTripTime:        remote.TotalRoundTripTime.Seconds(),

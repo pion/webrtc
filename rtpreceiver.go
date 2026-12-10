@@ -472,16 +472,20 @@ func (r *RTPReceiver) collectStats(collector *statsReportCollector, statsGetter 
 		}
 
 		inboundStats := InboundRTPStreamStats{
+			ReceivedRTPStreamStats: ReceivedRTPStreamStats{
+				RTPStreamStats: RTPStreamStats{
+					Timestamp:   now,
+					Type:        StatsTypeInboundRTP,
+					ID:          inboundID,
+					SSRC:        remoteTrack.SSRC(),
+					Kind:        r.kind.String(),
+					TransportID: r.transport.statsID,
+					CodecID:     codecID,
+				},
+			},
 			Rid:             remoteTrack.RID(),
 			Mid:             mid,
-			Timestamp:       now,
-			Type:            StatsTypeInboundRTP,
-			ID:              inboundID,
-			SSRC:            remoteTrack.SSRC(),
-			Kind:            r.kind.String(),
 			TrackIdentifier: remoteTrack.ID(),
-			TransportID:     r.transport.statsID,
-			CodecID:         codecID,
 		}
 		stats := statsGetter.Get(uint32(remoteTrack.SSRC()))
 		populateInboundStats(&inboundStats, stats)
@@ -509,15 +513,19 @@ func newRemoteOutboundRTPStreamStats(
 	remote := stats.RemoteOutboundRTPStreamStats
 
 	return RemoteOutboundRTPStreamStats{
-		Timestamp:                 inboundStats.Timestamp,
-		Type:                      StatsTypeRemoteOutboundRTP,
-		ID:                        fmt.Sprintf("remote-outbound-rtp-%d", uint32(inboundStats.SSRC)),
-		SSRC:                      inboundStats.SSRC,
-		Kind:                      inboundStats.Kind,
-		TransportID:               inboundStats.TransportID,
-		CodecID:                   inboundStats.CodecID,
-		PacketsSent:               remote.PacketsSent,
-		BytesSent:                 remote.BytesSent,
+		SentRTPStreamStats: SentRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Timestamp:   inboundStats.Timestamp,
+				Type:        StatsTypeRemoteOutboundRTP,
+				ID:          fmt.Sprintf("remote-outbound-rtp-%d", uint32(inboundStats.SSRC)),
+				SSRC:        inboundStats.SSRC,
+				Kind:        inboundStats.Kind,
+				TransportID: inboundStats.TransportID,
+				CodecID:     inboundStats.CodecID,
+			},
+			PacketsSent: remote.PacketsSent,
+			BytesSent:   remote.BytesSent,
+		},
 		LocalID:                   inboundStats.ID,
 		RemoteTimestamp:           statsTimestampFrom(remote.RemoteTimeStamp),
 		ReportsSent:               remote.ReportsSent,
