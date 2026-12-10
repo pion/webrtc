@@ -83,15 +83,22 @@ func getStatsSamples() []statSample { //nolint:cyclop
 }
 `
 	inboundRTPStreamStats := InboundRTPStreamStats{
+		ReceivedRTPStreamStats: ReceivedRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Timestamp:   1688978831527.718,
+				ID:          "IT01A2184088143",
+				Type:        StatsTypeInboundRTP,
+				SSRC:        2184088143,
+				Kind:        "audio",
+				TransportID: "T01",
+				CodecID:     "CIT01_111_minptime=10;useinbandfec=1",
+			},
+			PacketsReceived: 6,
+			PacketsLost:     7,
+			Jitter:          8,
+		},
 		Rid:                            "q",
 		Mid:                            "1",
-		Timestamp:                      1688978831527.718,
-		ID:                             "IT01A2184088143",
-		Type:                           StatsTypeInboundRTP,
-		SSRC:                           2184088143,
-		Kind:                           "audio",
-		TransportID:                    "T01",
-		CodecID:                        "CIT01_111_minptime=10;useinbandfec=1",
 		TotalProcessingDelay:           23,
 		NACKCount:                      3,
 		JitterBufferDelay:              24,
@@ -107,9 +114,6 @@ func getStatsSamples() []statSample { //nolint:cyclop
 		AudioLevel:                     34,
 		TotalAudioEnergy:               35,
 		TotalSamplesDuration:           36,
-		PacketsReceived:                6,
-		PacketsLost:                    7,
-		Jitter:                         8,
 		PacketsDiscarded:               9,
 		TrackIdentifier:                "d57dbc4b-484b-4b40-9088-d3150e3a2010",
 		RemoteID:                       "ROA2184088143",
@@ -165,15 +169,21 @@ func getStatsSamples() []statSample { //nolint:cyclop
 }
 `
 	outboundRTPStreamStats := OutboundRTPStreamStats{
+		SentRTPStreamStats: SentRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Timestamp:   1688978831527.718,
+				Type:        StatsTypeOutboundRTP,
+				ID:          "OT01A2184088143",
+				SSRC:        2184088143,
+				Kind:        "video",
+				TransportID: "T01",
+				CodecID:     "COT01_111_minptime=10;useinbandfec=1",
+			},
+			PacketsSent: 6,
+			BytesSent:   9,
+		},
 		Mid:                      "1",
 		Rid:                      "hi",
-		Timestamp:                1688978831527.718,
-		Type:                     StatsTypeOutboundRTP,
-		ID:                       "OT01A2184088143",
-		SSRC:                     2184088143,
-		Kind:                     "video",
-		TransportID:              "T01",
-		CodecID:                  "COT01_111_minptime=10;useinbandfec=1",
 		HeaderBytesSent:          24,
 		RetransmittedPacketsSent: 25,
 		RetransmittedBytesSent:   26,
@@ -181,12 +191,9 @@ func getStatsSamples() []statSample { //nolint:cyclop
 		PLICount:                 2,
 		NACKCount:                3,
 		QPSum:                    5,
-		PacketsSent:              6,
-		BytesSent:                9,
 		RemoteID:                 "ROA2184088143",
 		LastPacketSentTimestamp:  11,
 		TargetBitrate:            12,
-		TotalEncodedBytesTarget:  27,
 		FrameWidth:               28,
 		FrameHeight:              29,
 		FramesPerSecond:          30,
@@ -235,7 +242,6 @@ func getStatsSamples() []statSample { //nolint:cyclop
   "remoteId": "ROA2184088143",
   "lastPacketSentTimestamp": 11,
   "targetBitrate": 12,
-  "totalEncodedBytesTarget": 27,
   "frameWidth": 28,
   "frameHeight": 29,
   "framesPerSecond": 30,
@@ -263,21 +269,20 @@ func getStatsSamples() []statSample { //nolint:cyclop
 }
 `
 	remoteInboundRTPStreamStats := RemoteInboundRTPStreamStats{
-		Timestamp:                 1688978831527.718,
-		Type:                      StatsTypeRemoteInboundRTP,
-		ID:                        "RIA2184088143",
-		SSRC:                      2184088143,
-		Kind:                      "audio",
-		TransportID:               "T01",
-		CodecID:                   "COT01_111_minptime=10;useinbandfec=1",
-		FIRCount:                  1,
-		PLICount:                  2,
-		NACKCount:                 3,
-		QPSum:                     5,
-		PacketsReceived:           6,
-		PacketsLost:               7,
-		Jitter:                    8,
-		PacketsDiscarded:          9,
+		ReceivedRTPStreamStats: ReceivedRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Timestamp:   1688978831527.718,
+				Type:        StatsTypeRemoteInboundRTP,
+				ID:          "RIA2184088143",
+				SSRC:        2184088143,
+				Kind:        "audio",
+				TransportID: "T01",
+				CodecID:     "COT01_111_minptime=10;useinbandfec=1",
+			},
+			PacketsReceived: 6,
+			PacketsLost:     7,
+			Jitter:          8,
+		},
 		LocalID:                   "RIA2184088143",
 		RoundTripTime:             19,
 		TotalRoundTripTime:        21,
@@ -293,14 +298,9 @@ func getStatsSamples() []statSample { //nolint:cyclop
   "kind": "audio",
   "transportId": "T01",
   "codecId": "COT01_111_minptime=10;useinbandfec=1",
-  "firCount": 1,
-  "pliCount": 2,
-  "nackCount": 3,
-  "qpSum": 5,
   "packetsReceived": 6,
   "packetsLost": 7,
   "jitter": 8,
-  "packetsDiscarded": 9,
   "localId": "RIA2184088143",
   "roundTripTime": 19,
   "totalRoundTripTime": 21,
@@ -309,19 +309,19 @@ func getStatsSamples() []statSample { //nolint:cyclop
 }
 `
 	remoteOutboundRTPStreamStats := RemoteOutboundRTPStreamStats{
-		Timestamp:                 1688978831527.718,
-		Type:                      StatsTypeRemoteOutboundRTP,
-		ID:                        "ROA2184088143",
-		SSRC:                      2184088143,
-		Kind:                      "audio",
-		TransportID:               "T01",
-		CodecID:                   "CIT01_111_minptime=10;useinbandfec=1",
-		FIRCount:                  1,
-		PLICount:                  2,
-		NACKCount:                 3,
-		QPSum:                     5,
-		PacketsSent:               1259,
-		BytesSent:                 92654,
+		SentRTPStreamStats: SentRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Timestamp:   1688978831527.718,
+				Type:        StatsTypeRemoteOutboundRTP,
+				ID:          "ROA2184088143",
+				SSRC:        2184088143,
+				Kind:        "audio",
+				TransportID: "T01",
+				CodecID:     "CIT01_111_minptime=10;useinbandfec=1",
+			},
+			PacketsSent: 1259,
+			BytesSent:   92654,
+		},
 		LocalID:                   "IT01A2184088143",
 		RemoteTimestamp:           1689668361298,
 		ReportsSent:               9,
@@ -338,10 +338,6 @@ func getStatsSamples() []statSample { //nolint:cyclop
   "kind": "audio",
   "transportId": "T01",
   "codecId": "CIT01_111_minptime=10;useinbandfec=1",
-  "firCount": 1,
-  "pliCount": 2,
-  "nackCount": 3,
-  "qpSum": 5,
   "packetsSent": 1259,
   "bytesSent": 92654,
   "localId": "IT01A2184088143",
@@ -784,26 +780,57 @@ func TestRTPStreamStatsMarshalKindGating(t *testing.T) {
 		return members
 	}
 
-	audio := marshalMembers(t, InboundRTPStreamStats{Type: StatsTypeInboundRTP, Kind: "audio", FrameWidth: 640})
+	audio := marshalMembers(t, InboundRTPStreamStats{
+		ReceivedRTPStreamStats: ReceivedRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Type: StatsTypeInboundRTP,
+				Kind: "audio",
+			},
+		},
+		FrameWidth: 640,
+	})
 	assert.Contains(t, audio, "audioLevel")
 	assert.Contains(t, audio, "packetsReceived")
 	for _, member := range inboundRTPVideoOnlyMembers {
 		assert.NotContains(t, audio, member)
 	}
 
-	video := marshalMembers(t, InboundRTPStreamStats{Type: StatsTypeInboundRTP, Kind: "video", AudioLevel: 0.5})
+	video := marshalMembers(t, InboundRTPStreamStats{
+		ReceivedRTPStreamStats: ReceivedRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Type: StatsTypeInboundRTP,
+				Kind: "video",
+			},
+		},
+		AudioLevel: 0.5,
+	})
 	assert.Equal(t, float64(0), video["framesDecoded"])
 	assert.Contains(t, video, "packetsReceived")
 	for _, member := range inboundRTPAudioOnlyMembers {
 		assert.NotContains(t, video, member)
 	}
 
-	outboundAudio := marshalMembers(t, OutboundRTPStreamStats{Type: StatsTypeOutboundRTP, Kind: "audio", Rid: "hi"})
+	outboundAudio := marshalMembers(t, OutboundRTPStreamStats{
+		SentRTPStreamStats: SentRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Type: StatsTypeOutboundRTP,
+				Kind: "audio",
+			},
+		},
+		Rid: "hi",
+	})
 	assert.Contains(t, outboundAudio, "packetsSent")
 	for _, member := range outboundRTPVideoOnlyMembers {
 		assert.NotContains(t, outboundAudio, member)
 	}
-	assert.Contains(t, marshalMembers(t, OutboundRTPStreamStats{Type: StatsTypeOutboundRTP, Kind: "video"}), "framesEncoded")
+	assert.Contains(t, marshalMembers(t, OutboundRTPStreamStats{
+		SentRTPStreamStats: SentRTPStreamStats{
+			RTPStreamStats: RTPStreamStats{
+				Type: StatsTypeOutboundRTP,
+				Kind: "video",
+			},
+		},
+	}), "framesEncoded")
 }
 
 func TestStatsUnmarshal(t *testing.T) {
