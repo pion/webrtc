@@ -756,6 +756,7 @@ func TestNackNotSentForRTX(t *testing.T) { //nolint:cyclop
 	assert.NoError(t, me.RegisterDefaultCodecs())
 	ir := &interceptor.Registry{}
 	ir.Add(&mock_interceptor.Factory{
+		At: interceptor.PositionNetwork,
 		NewInterceptorFn: func(_ string) (interceptor.Interceptor, error) {
 			return &mock_interceptor.Interceptor{
 				BindRTCPWriterFn: func(writer interceptor.RTCPWriter) interceptor.RTCPWriter {

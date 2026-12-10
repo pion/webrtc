@@ -288,6 +288,10 @@ func (f packetDropInterceptorFactory) NewInterceptor(_ string) (interceptor.Inte
 	return &dropFilter{}, nil
 }
 
+func (f packetDropInterceptorFactory) Position() interceptor.Position {
+	return interceptor.PositionNetwork
+}
+
 // dropFilter drops outgoing video packets based on sequence number.
 type dropFilter struct {
 	interceptor.NoOp
