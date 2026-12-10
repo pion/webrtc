@@ -3,11 +3,12 @@ module github.com/pion/webrtc/v5
 go 1.24.0
 
 require (
+	github.com/pion/bwe v0.1.0
 	github.com/pion/datachannel v1.6.4
 	github.com/pion/dtls/v4 v4.0.2
 	github.com/pion/format v0.0.1
 	github.com/pion/ice/v5 v5.0.0-rc.11
-	github.com/pion/interceptor v1.0.0-rc.1
+	github.com/pion/interceptor v1.0.0-rc.4
 	github.com/pion/logging v0.2.4
 	github.com/pion/randutil v0.1.0
 	github.com/pion/rtcp v1.2.20
@@ -27,7 +28,6 @@ require (
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/onsi/ginkgo v1.16.5 // indirect
 	github.com/onsi/gomega v1.17.0 // indirect
-	github.com/pion/dtls/v3 v3.1.16 // indirect
 	github.com/pion/mdns/v2 v2.2.2 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect

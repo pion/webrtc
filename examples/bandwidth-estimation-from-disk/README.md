@@ -1,8 +1,8 @@
 # bandwidth-estimation-from-disk
 bandwidth-estimation-from-disk demonstrates how to use Pion's Bandwidth Estimation APIs.
 
-Pion provides multiple Bandwidth Estimators, but they all satisfy one interface. This interface
-emits an int for how much bandwidth is available to send. It is then up to the sender to meet that number.
+The estimator from [pion/bwe](https://github.com/pion/bwe) emits an int for how much bandwidth is
+available to send. It is then up to the sender to meet that number.
 
 ## Instructions
 ### Create IVF files named `high.ivf` `med.ivf` and `low.ivf`
