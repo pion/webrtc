@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -101,6 +102,7 @@ type PeerConnection struct {
 
 	interceptorRTCPWriter interceptor.RTCPWriter
 	statsGetter           stats.Getter
+	finalStats            StatsReport
 }
 
 // NewPeerConnection creates a PeerConnection with the default codecs and interceptors.
@@ -3051,8 +3053,11 @@ func (pc *PeerConnection) close(shouldGracefullyClose bool) error { //nolint:cyc
 	// https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-close (step #3)
 	pc.signalingState.Set(SignalingStateClosed)
 
+	finalStats := pc.GetStats()
+
 	// https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-close (step #4)
 	pc.mu.Lock()
+	pc.finalStats = finalStats
 	for _, t := range pc.rtpTransceivers {
 		closeErrs = append(closeErrs, t.Stop())
 	}
@@ -3070,11 +3075,18 @@ func (pc *PeerConnection) close(shouldGracefullyClose bool) error { //nolint:cyc
 
 	// https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-close (step #6)
 	if pc.sctpTransport != nil {
+		pc.retainStats(pc.sctpTransport.collectStats)
 		closeErrs = append(closeErrs, pc.sctpTransport.Stop())
 	}
 
 	// https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-close (step #7)
 	closeErrs = append(closeErrs, pc.dtlsTransport.Stop())
+
+	if pc.iceGatherer != nil {
+		pc.retainStats(func(collector *statsReportCollector) {
+			pc.iceGatherer.collectStats(collector, pc.dtlsTransport.statsID)
+		})
+	}
 
 	// https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-close (step #8, #9, #10)
 	if pc.iceTransport != nil && !shouldGracefullyClose {
@@ -3212,7 +3224,8 @@ func (pc *PeerConnection) GetStats() StatsReport {
 	statsCollector.Collecting()
 
 	pc.mu.Lock()
-	if pc.iceGatherer != nil {
+	copyStats(statsCollector.report, pc.finalStats)
+	if pc.iceGatherer != nil && pc.finalStats == nil {
 		pc.iceGatherer.collectStats(statsCollector, pc.dtlsTransport.statsID)
 	}
 	if pc.dtlsTransport != nil {
@@ -3234,7 +3247,9 @@ func (pc *PeerConnection) GetStats() StatsReport {
 
 		d.collectStats(statsCollector)
 	}
-	pc.sctpTransport.collectStats(statsCollector)
+	if pc.finalStats == nil {
+		pc.sctpTransport.collectStats(statsCollector)
+	}
 
 	stats := PeerConnectionStats{
 		Timestamp:             statsTimestampNow(),
@@ -3261,6 +3276,27 @@ func (pc *PeerConnection) GetStats() StatsReport {
 	}
 
 	return statsCollector.Ready()
+}
+
+func (pc *PeerConnection) retainStats(collect func(*statsReportCollector)) {
+	collector := newStatsReportCollector()
+	collect(collector)
+	report := collector.Ready()
+
+	pc.mu.Lock()
+	maps.Copy(pc.finalStats, report)
+	pc.mu.Unlock()
+}
+
+func copyStats(dst, src StatsReport) {
+	for id, stats := range src {
+		if sctpStats, ok := stats.(SCTPTransportStats); ok && sctpStats.Metadata != nil {
+			metadata := *sctpStats.Metadata
+			sctpStats.Metadata = &metadata
+			stats = sctpStats
+		}
+		dst[id] = stats
+	}
 }
 
 // Start all transports. PeerConnection now has enough state.
