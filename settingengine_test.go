@@ -209,77 +209,42 @@ func TestSettingEngine_SetICETCP(t *testing.T) {
 	assert.Equal(t, tcpMux, settingEngine.iceTCPMux)
 }
 
-func TestSettingEngine_SetDisableMediaEngineCopy(t *testing.T) {
-	t.Run("Copy", func(t *testing.T) {
-		mediaEngine := &MediaEngine{}
-		assert.NoError(t, mediaEngine.RegisterDefaultCodecs())
+func TestMediaEngineCopy(t *testing.T) {
+	mediaEngine := &MediaEngine{}
+	assert.NoError(t, mediaEngine.RegisterDefaultCodecs())
 
-		api := NewAPI(WithMediaEngine(mediaEngine))
+	api := NewAPI(WithMediaEngine(mediaEngine))
 
-		offerer, answerer, err := api.newPair(Configuration{})
-		assert.NoError(t, err)
+	offerer, answerer, err := api.newPair(Configuration{})
+	assert.NoError(t, err)
 
-		_, err = offerer.AddTransceiverFromKind(RTPCodecTypeVideo)
-		assert.NoError(t, err)
+	_, err = offerer.AddTransceiverFromKind(RTPCodecTypeVideo)
+	assert.NoError(t, err)
 
-		assert.NoError(t, signalPair(offerer, answerer))
+	assert.NoError(t, signalPair(offerer, answerer))
 
-		// Assert that the MediaEngine the user created isn't modified
-		assert.False(t, mediaEngine.negotiatedVideo)
-		assert.Empty(t, mediaEngine.negotiatedVideoCodecs)
+	// Assert that the MediaEngine the user created isn't modified
+	assert.False(t, mediaEngine.negotiatedVideo)
+	assert.Empty(t, mediaEngine.negotiatedVideoCodecs)
 
-		// Assert that the internal MediaEngine is modified
-		assert.True(t, offerer.api.mediaEngine.negotiatedVideo)
-		assert.NotEmpty(t, offerer.api.mediaEngine.negotiatedVideoCodecs)
+	// Assert that the internal MediaEngine is modified
+	assert.True(t, offerer.api.mediaEngine.negotiatedVideo)
+	assert.NotEmpty(t, offerer.api.mediaEngine.negotiatedVideoCodecs)
 
-		closePairNow(t, offerer, answerer)
+	closePairNow(t, offerer, answerer)
 
-		newOfferer, newAnswerer, err := api.newPair(Configuration{})
-		assert.NoError(t, err)
+	newOfferer, newAnswerer, err := api.newPair(Configuration{})
+	assert.NoError(t, err)
 
-		// Assert that the first internal MediaEngine hasn't been cleared
-		assert.True(t, offerer.api.mediaEngine.negotiatedVideo)
-		assert.NotEmpty(t, offerer.api.mediaEngine.negotiatedVideoCodecs)
+	// Assert that the first internal MediaEngine hasn't been cleared
+	assert.True(t, offerer.api.mediaEngine.negotiatedVideo)
+	assert.NotEmpty(t, offerer.api.mediaEngine.negotiatedVideoCodecs)
 
-		// Assert that the new internal MediaEngine isn't modified
-		assert.False(t, newOfferer.api.mediaEngine.negotiatedVideo)
-		assert.Empty(t, newAnswerer.api.mediaEngine.negotiatedVideoCodecs)
+	// Assert that the new internal MediaEngine isn't modified
+	assert.False(t, newOfferer.api.mediaEngine.negotiatedVideo)
+	assert.Empty(t, newAnswerer.api.mediaEngine.negotiatedVideoCodecs)
 
-		closePairNow(t, newOfferer, newAnswerer)
-	})
-
-	t.Run("No Copy", func(t *testing.T) {
-		mediaEngine := &MediaEngine{}
-		assert.NoError(t, mediaEngine.RegisterDefaultCodecs())
-
-		s := SettingEngine{}
-		s.DisableMediaEngineCopy(true)
-
-		api := NewAPI(WithMediaEngine(mediaEngine), WithSettingEngine(s))
-
-		offerer, answerer, err := api.newPair(Configuration{})
-		assert.NoError(t, err)
-
-		_, err = offerer.AddTransceiverFromKind(RTPCodecTypeVideo)
-		assert.NoError(t, err)
-
-		assert.NoError(t, signalPair(offerer, answerer))
-
-		// Assert that the user MediaEngine was modified, so no copy happened
-		assert.True(t, mediaEngine.negotiatedVideo)
-		assert.NotEmpty(t, mediaEngine.negotiatedVideoCodecs)
-
-		closePairNow(t, offerer, answerer)
-
-		offerer, answerer, err = api.newPair(Configuration{})
-		assert.NoError(t, err)
-
-		// Assert that the new internal MediaEngine was modified, so no copy happened
-		assert.True(t, offerer.api.mediaEngine.negotiatedVideo)
-		assert.NotEmpty(t, offerer.api.mediaEngine.negotiatedVideoCodecs)
-
-		closePairNow(t, offerer, answerer)
-	})
+	closePairNow(t, newOfferer, newAnswerer)
 }
 
 func TestSetDTLSRetransmissionInterval(t *testing.T) {
@@ -531,9 +496,6 @@ func TestSettingEngine_UDPMuxProxyBindingAndTCPFlags(t *testing.T) {
 func TestSettingEngine_MediaEngineAndMTUFlags(t *testing.T) {
 	var se SettingEngine
 
-	se.DisableMediaEngineMultipleCodecs(true)
-	assert.True(t, se.disableMediaEngineMultipleCodecs)
-
 	se.SetReceiveMTU(1337)
 	assert.Equal(t, uint(1337), se.receiveMTU)
 }
@@ -559,7 +521,7 @@ func TestSettingEngine_DTLSSetters(t *testing.T) {
 	se.SetDTLSSupportedProtocols("webrtc")
 
 	called := false
-	se.SetDTLSCustomerCipherSuites(func() []dtlsCipherSuite.Suite {
+	se.SetDTLSCustomCipherSuites(func() []dtlsCipherSuite.Suite {
 		called = true
 
 		return nil
@@ -587,12 +549,10 @@ func TestSettingEngine_DTLSSetters(t *testing.T) {
 func TestSettingEngine_SCTPSetters(t *testing.T) {
 	var se SettingEngine
 
-	se.EnableSCTPZeroChecksum(true)
 	se.SetSCTPMinCwnd(11)
 	se.SetSCTPFastRtxWnd(22)
 	se.SetSCTPCwndCAStep(33)
 
-	assert.True(t, se.sctp.enableZeroChecksum)
 	assert.Equal(t, uint32(11), se.sctp.minCwnd)
 	assert.Equal(t, uint32(22), se.sctp.fastRtxWnd)
 	assert.Equal(t, uint32(33), se.sctp.cwndCAStep)

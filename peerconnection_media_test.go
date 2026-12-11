@@ -853,8 +853,6 @@ func TestAddTransceiverFromRemoteDescription(t *testing.T) {
 	defer report()
 
 	// offer side
-	se := SettingEngine{}
-	se.DisableMediaEngineCopy(true)
 	mediaEngineOffer := &MediaEngine{}
 	// offer side has fewer codecs than answer side
 	for _, codec := range []RTPCodecParameters{
@@ -877,7 +875,7 @@ func TestAddTransceiverFromRemoteDescription(t *testing.T) {
 	} {
 		assert.NoError(t, mediaEngineOffer.RegisterCodec(codec, RTPCodecTypeVideo))
 	}
-	pcOffer, err := NewAPI(WithSettingEngine(se), WithMediaEngine(mediaEngineOffer)).NewPeerConnection(Configuration{})
+	pcOffer, err := NewAPI(WithMediaEngine(mediaEngineOffer)).NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
 
 	// answer side

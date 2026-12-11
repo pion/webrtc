@@ -170,12 +170,7 @@ func (api *API) NewPeerConnection(configuration Configuration) (*PeerConnection,
 		interceptor:   i,
 	}
 
-	if api.settingEngine.disableMediaEngineCopy {
-		pc.api.mediaEngine = api.mediaEngine
-	} else {
-		pc.api.mediaEngine = api.mediaEngine.copy()
-	}
-	pc.api.mediaEngine.setMultiCodecNegotiation(!api.settingEngine.disableMediaEngineMultipleCodecs)
+	pc.api.mediaEngine = api.mediaEngine.copy()
 
 	if err = pc.initConfiguration(configuration); err != nil {
 		return nil, err
