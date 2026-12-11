@@ -18,14 +18,10 @@ import (
 	"github.com/pion/transport/v5/deadline"
 )
 
-type peekedPacket struct {
-	payload    []byte
-	attributes interceptor.Attributes
-}
-
 // TrackRemote represents a single inbound source of media.
 type TrackRemote struct {
-	mu sync.RWMutex
+	mu     sync.RWMutex
+	readMu sync.Mutex
 
 	id       string
 	streamID string
@@ -43,8 +39,6 @@ type TrackRemote struct {
 	streamFuture                      *trackStreamFuture
 	streamsReadyCancel                context.CancelFunc
 	rtpReadDeadline, rtcpReadDeadline *deadline.Deadline
-
-	peekedPackets []*peekedPacket
 
 	audioPlayoutStatsProviders []AudioPlayoutStatsProvider
 }
@@ -140,24 +134,10 @@ func (t *TrackRemote) Read(b []byte) (n int, attributes interceptor.Attributes, 
 		return 0, nil, err
 	}
 
-	t.mu.Lock()
 	receiver := t.receiver
-	var peekedPkt *peekedPacket
-	if len(t.peekedPackets) != 0 {
-		peekedPkt = t.peekedPackets[0]
-		t.peekedPackets = t.peekedPackets[1:]
-	}
-	t.mu.Unlock()
 
 	if receiver.haveClosed() {
 		return 0, nil, io.EOF
-	}
-
-	if peekedPkt != nil {
-		n = copy(b, peekedPkt.payload)
-		err = t.checkAndUpdateTrack(b)
-
-		return n, peekedPkt.attributes, err
 	}
 
 	n, attributes, err = receiver.readRTP(b, t)

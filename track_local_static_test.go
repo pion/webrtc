@@ -770,15 +770,20 @@ func Test_TrackRemote_ReadRTP_UnmarshalError(t *testing.T) {
 	}
 
 	recv := &RTPReceiver{
-		api:  api,
-		kind: RTPCodecTypeVideo,
+		received: make(chan any),
+		api:      api,
+		kind:     RTPCodecTypeVideo,
 	}
 
 	tr := newTrackRemote(RTPCodecTypeVideo, 0, 0, "", recv)
 
-	tr.mu.Lock()
-	tr.peekedPackets = []*peekedPacket{{payload: []byte{0x80, 96}}}
-	tr.mu.Unlock()
+	close(recv.received)
+	recv.tracks = []trackStreams{{track: tr, rtpInterceptor: interceptor.RTPReaderFunc(
+		func(b []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
+			// The extension bit is set, but the extension header is missing.
+			return copy(b, []byte{0x90, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}), a, nil
+		},
+	)}}
 
 	pkt, attrs, err := tr.ReadRTP()
 	require.Error(t, err, "expected Unmarshal to fail on too-short RTP data")

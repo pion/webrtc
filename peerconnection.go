@@ -2349,30 +2349,9 @@ func (pc *PeerConnection) handleIncomingSSRC(rtpStream *srtp.ReadStreamSRTP, ssr
 		}
 	}()
 
-	// try to read simulcast IDs from the packet we already have
-	mid, rid, rsid, _, err := handleUnknownRTPPacket(
-		b[:i], uint8(midExtensionID), //nolint:gosec // G115
-		uint8(streamIDExtensionID),       //nolint:gosec // G115
-		uint8(repairStreamIDExtensionID), //nolint:gosec // G115
-	)
-	if err != nil {
-		return err
-	}
-
-	peekedPackets := []*peekedPacket(nil)
-
-	// if the first packet didn't contain simuilcast IDs, then probe more packets
-	for readCount := 0; (mid == "" || (rid == "" && rsid == "")) && readCount < simulcastProbeCount; {
-		i, attributes, readErr := result.rtpInterceptor.Read(b, nil)
-		if readErr != nil {
-			return readErr
-		}
-
-		peekedPackets = append(peekedPackets, &peekedPacket{
-			payload:    slices.Clone(b[:i]),
-			attributes: attributes,
-		})
-
+	// Peek retains the raw packets in SRTP so the receiver can process each one after binding the RID.
+	var mid, rid, rsid string
+	for readCount := 0; ; {
 		var paddingOnly bool
 		mid, rid, rsid, paddingOnly, err = handleUnknownRTPPacket(
 			b[:i], uint8(midExtensionID), //nolint:gosec // G115
@@ -2382,13 +2361,18 @@ func (pc *PeerConnection) handleIncomingSSRC(rtpStream *srtp.ReadStreamSRTP, ssr
 		if err != nil {
 			return err
 		}
+		if mid != "" && (rid != "" || rsid != "") {
+			break
+		}
 		if !paddingOnly {
 			readCount++
+			if readCount >= simulcastProbeCount {
+				return errPeerConnSimulcastIncomingSSRCFailed
+			}
 		}
-	}
-
-	if mid == "" || (rid == "" && rsid == "") {
-		return errPeerConnSimulcastIncomingSSRCFailed
+		if i, err = rtpStream.Peek(b); err != nil {
+			return err
+		}
 	}
 
 	for _, t := range pc.GetTransceivers() {
@@ -2413,7 +2397,7 @@ func (pc *PeerConnection) handleIncomingSSRC(rtpStream *srtp.ReadStreamSRTP, ssr
 				return ErrCodecNotFound
 			}
 			receiverParameters.Codecs = []RTPCodecParameters{*codec}
-			_, err = receiver.receiveForRid(rid, receiverParameters, streamInfo, result, peekedPackets)
+			_, err = receiver.receiveForRid(rid, receiverParameters, streamInfo, result)
 		}
 		handedToReceiver = err == nil || receiver.ownsStream(streamInfo)
 
