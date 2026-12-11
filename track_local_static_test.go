@@ -6,16 +6,19 @@
 package webrtc
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"math"
 	"net"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/pion/interceptor"
 	"github.com/pion/rtp"
+	rtpv3 "github.com/pion/rtp/v3"
+	"github.com/pion/rtp/v3/codecs"
 	"github.com/pion/transport/v5/test"
 	"github.com/pion/webrtc/v5/pkg/media"
 	"github.com/stretchr/testify/assert"
@@ -253,38 +256,9 @@ func BenchmarkTrackLocalWrite(b *testing.B) {
 	}
 }
 
-type TestPacketizer struct {
-	rtp.Packetizer
-	checked [3]bool
-}
-
-func (p *TestPacketizer) GeneratePadding(samples uint32) []*rtp.Packet {
-	packets := p.Packetizer.GeneratePadding(samples)
-	for _, packet := range packets {
-		// Reset padding to ensure we control it
-		packet.Header.PaddingSize = 0
-		packet.PaddingSize = 0
-		packet.Payload = nil
-
-		p.checked[packet.SequenceNumber%3] = true
-		switch packet.SequenceNumber % 3 {
-		case 0:
-			// Recommended way to add padding
-			packet.Header.PaddingSize = 255
-		case 1:
-			// This was used as a workaround so has to be supported too
-			packet.Payload = make([]byte, 255)
-			packet.Payload[254] = 255
-		case 2:
-			// This field is deprecated but still used by some clients
-			packet.PaddingSize = 255
-		}
-	}
-
-	return packets
-}
-
 func Test_TrackLocalStatic_Padding(t *testing.T) {
+	defer test.TimeOut(30 * time.Second).Stop()
+
 	mediaEngineOne := &MediaEngine{}
 	assert.NoError(t, mediaEngineOne.RegisterCodec(RTPCodecParameters{RTPCodecCapability: RTPCodecCapability{MimeType: "video/VP8", ClockRate: 90000, Channels: 0, SDPFmtpLine: "", RTCPFeedback: nil}, PayloadType: 100}, RTPCodecTypeVideo))
 
@@ -297,7 +271,7 @@ func Test_TrackLocalStatic_Padding(t *testing.T) {
 	answerer, err := NewAPI(WithMediaEngine(mediaEngineTwo)).NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
 
-	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+	track, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
 	assert.NoError(t, err)
 
 	_, err = offerer.AddTransceiverFromKind(RTPCodecTypeVideo)
@@ -326,24 +300,30 @@ func Test_TrackLocalStatic_Padding(t *testing.T) {
 
 	assert.NoError(t, signalPair(offerer, answerer))
 
-	exit := false
-
-	// Use a custom packetizer that generates packets with padding in a few different ways
-	packetizer := &TestPacketizer{Packetizer: track.packetizer}
-	track.packetizer = packetizer
-
-	for !exit {
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	defer closePairNow(t, offerer, answerer)
+	var seq uint16
+	for {
 		select {
-		case <-time.After(1 * time.Millisecond):
-			assert.NoError(t, track.GeneratePadding(1))
+		case <-ticker.C:
+			packet := &rtp.Packet{Header: rtp.Header{Version: 2, Padding: true, SequenceNumber: seq}}
+			switch seq % 3 {
+			case 0:
+				packet.Header.PaddingSize = 255
+			case 1:
+				// Some callers include the padding bytes in the payload.
+				packet.Payload = make([]byte, 255)
+				packet.Payload[254] = 255
+			case 2:
+				packet.PaddingSize = 255 //nolint:staticcheck // Cover the deprecated field.
+			}
+			require.NoError(t, track.WriteRTP(packet))
+			seq++
 		case <-onTrackFired.Done():
-			exit = true
+			return
 		}
 	}
-
-	closePairNow(t, offerer, answerer)
-
-	assert.Equal(t, [3]bool{true, true, true}, packetizer.checked)
 }
 
 func Test_TrackLocalStatic_RTX(t *testing.T) {
@@ -373,10 +353,16 @@ type customCodecPayloader struct {
 	invokeCount atomic.Int32
 }
 
-func (c *customCodecPayloader) Payload(_ uint16, payload []byte) [][]byte {
+func (c *customCodecPayloader) PacketizeTo(
+	dst []byte, sample rtpv3.MediaSample, emit func(rtpv3.PayloadFragment) error,
+) error {
 	c.invokeCount.Add(1)
+	if len(sample.Payload) > len(dst) {
+		return io.ErrShortBuffer
+	}
+	n := copy(dst, sample.Payload)
 
-	return [][]byte{payload}
+	return emit(rtpv3.PayloadFragment{Payload: dst[:n:n], Marker: true})
 }
 
 func Test_TrackLocalStatic_Payloader(t *testing.T) {
@@ -396,7 +382,7 @@ func Test_TrackLocalStatic_Payloader(t *testing.T) {
 		RTPCodecCapability{MimeType: mimeTypeCustomCodec},
 		"video",
 		"pion",
-		WithPayloader(func(c RTPCodecCapability) (rtp.Payloader, error) {
+		WithPayloader(func(c RTPCodecCapability) (rtpv3.Payloader, error) {
 			require.Equal(t, c.MimeType, mimeTypeCustomCodec)
 
 			return customPayloader, nil
@@ -419,111 +405,44 @@ func Test_TrackLocalStatic_Payloader(t *testing.T) {
 	sendVideoUntilDone(t, onTrackFired.Done(), []*TrackLocalStaticSample{track})
 
 	closePairNow(t, offerer, answerer)
+	assert.Positive(t, customPayloader.invokeCount.Load())
 }
 
-func Test_TrackLocalStatic_Timestamp(t *testing.T) {
-	lim := test.TimeOut(time.Second * 30)
-	defer lim.Stop()
-
-	report := test.CheckRoutines(t)
-	defer report()
-
-	initialTimestamp := uint32(12345)
-	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion", WithRTPTimestamp(initialTimestamp))
-	assert.NoError(t, err)
-
-	pcOffer, pcAnswer, err := newPair()
-	assert.NoError(t, err)
-
-	_, err = pcOffer.AddTrack(track)
-	assert.NoError(t, err)
-
-	onTrackFired, onTrackFiredFunc := context.WithCancel(context.Background())
-	pcAnswer.OnTrack(func(trackRemote *TrackRemote, _ *RTPReceiver) {
-		pkt, _, err := trackRemote.ReadRTP()
-		assert.NoError(t, err)
-		assert.GreaterOrEqual(t, pkt.Timestamp, initialTimestamp)
-		// not accurate, but some grace period for slow CI test runners.
-		assert.LessOrEqual(t, pkt.Timestamp, initialTimestamp+100000)
-
-		onTrackFiredFunc()
-	})
-
-	assert.NoError(t, signalPair(pcOffer, pcAnswer))
-
-	sendVideoUntilDone(t, onTrackFired.Done(), []*TrackLocalStaticSample{track})
-
-	<-onTrackFired.Done()
-	closePairNow(t, pcOffer, pcAnswer)
+type recordingTrackWriter struct {
+	packets []rtp.Packet
+	err     error
 }
 
-func Test_TrackLocalStatic_SequenceNumber(t *testing.T) {
-	lim := test.TimeOut(time.Second * 30)
-	defer lim.Stop()
+func (w *recordingTrackWriter) WriteRTP(header *rtp.Header, payload []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	w.packets = append(w.packets, rtp.Packet{Header: header.Clone(), Payload: payload})
 
-	report := test.CheckRoutines(t)
-	defer report()
-
-	initialSeqNumber := uint16(12345)
-	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion", WithRTPSequenceNumber(initialSeqNumber))
-	assert.NoError(t, err)
-
-	pcOffer, pcAnswer, err := newPair()
-	assert.NoError(t, err)
-
-	_, err = pcOffer.AddTrack(track)
-	assert.NoError(t, err)
-
-	onTrackFired, onTrackFiredFunc := context.WithCancel(context.Background())
-	pcAnswer.OnTrack(func(trackRemote *TrackRemote, _ *RTPReceiver) {
-		pkt, _, err := trackRemote.ReadRTP()
-		assert.NoError(t, err)
-		assert.GreaterOrEqual(t, pkt.SequenceNumber, initialSeqNumber)
-		// not accurate, but some grace period for slow CI test runners.
-		assert.LessOrEqual(t, math.Abs(float64(pkt.SequenceNumber-initialSeqNumber)), 15.0)
-
-		onTrackFiredFunc()
-	})
-
-	assert.NoError(t, signalPair(pcOffer, pcAnswer))
-
-	sendVideoUntilDone(t, onTrackFired.Done(), []*TrackLocalStaticSample{track})
-
-	<-onTrackFired.Done()
-	closePairNow(t, pcOffer, pcAnswer)
+	return len(payload), nil
 }
 
-type dummyWriter struct{}
-
-func (dummyWriter) WriteRTP(_ *rtp.Header, _ []byte) (int, error) { return 0, nil }
-func (dummyWriter) Write(_ []byte) (int, error)                   { return 0, nil }
-
-type dummyTrackLocalContext struct {
-	id string
+func (*recordingTrackWriter) Write([]byte) (int, error) {
+	return 0, errors.ErrUnsupported
 }
 
-func (d dummyTrackLocalContext) ID() string                                      { return d.id }
-func (d dummyTrackLocalContext) SSRC() SSRC                                      { return 0 }
-func (d dummyTrackLocalContext) SSRCRetransmission() SSRC                        { return 0 }
-func (d dummyTrackLocalContext) SSRCForwardErrorCorrection() SSRC                { return 0 }
-func (d dummyTrackLocalContext) WriteStream() TrackLocalWriter                   { return dummyWriter{} }
-func (d dummyTrackLocalContext) HeaderExtensions() []RTPHeaderExtensionParameter { return nil }
-func (d dummyTrackLocalContext) RTCPReader() interceptor.RTCPReader              { return nil }
-func (d dummyTrackLocalContext) CodecParameters() []RTPCodecParameters {
-	return []RTPCodecParameters{{
-		RTPCodecCapability: RTPCodecCapability{
-			MimeType:  MimeTypeVP8,
-			ClockRate: 90000,
-		},
-		PayloadType: 96,
-	}}
+func sampleTrackContext(id string, writer TrackLocalWriter) *baseTrackLocalContext {
+	return &baseTrackLocalContext{
+		id:          id,
+		ssrc:        0x1234,
+		writeStream: writer,
+		params: RTPParameters{Codecs: []RTPCodecParameters{{
+			RTPCodecCapability: RTPCodecCapability{MimeType: MimeTypeVP8, ClockRate: 90000},
+			PayloadType:        96,
+		}}},
+	}
 }
 
 func Test_TrackLocalStaticRTP_Unbind_ErrUnbindFailed(t *testing.T) {
 	track, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
 	require.NoError(t, err)
 
-	ctx := dummyTrackLocalContext{id: "nonexistent-id"}
+	ctx := sampleTrackContext("nonexistent-id", &recordingTrackWriter{})
 
 	err = track.Unbind(ctx)
 	require.ErrorIs(t, err, ErrUnbindFailed)
@@ -554,25 +473,13 @@ func Test_TrackLocalStaticRTP_Codec_ReturnsConfiguredCodec(t *testing.T) {
 
 var errWriteBoom = errors.New("fake write failure")
 
-type errWriter struct{}
-
-func (errWriter) WriteRTP(_ *rtp.Header, _ []byte) (int, error) {
-	return 0, &net.OpError{Op: "write", Net: "udp", Err: errWriteBoom}
-}
-func (errWriter) Write(_ []byte) (int, error) { return 0, nil }
-
 func Test_TrackLocalStaticRTP_writeRTP_ReturnsError(t *testing.T) {
 	track, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "id", "stream")
 	require.NoError(t, err)
 
-	track.mu.Lock()
-	track.bindings = []trackBinding{{
-		id:          "b1",
-		ssrc:        0x1234,
-		payloadType: 96,
-		writeStream: errWriter{},
-	}}
-	track.mu.Unlock()
+	writer := &recordingTrackWriter{err: &net.OpError{Op: "write", Net: "udp", Err: errWriteBoom}}
+	_, err = track.Bind(sampleTrackContext("b1", writer))
+	require.NoError(t, err)
 
 	pkt := &rtp.Packet{Payload: []byte{0x01, 0x02, 0x03}}
 
@@ -612,114 +519,168 @@ func Test_TrackLocalStaticSample_Codec_ReturnsConfiguredCodec(t *testing.T) {
 var errPayloaderBoom = errors.New("payloader boom")
 
 func Test_TrackLocalStaticSample_Bind_PayloaderError(t *testing.T) {
-	sample, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8, ClockRate: 90000}, "video", "pion")
+	var attempts int
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion",
+		WithPayloader(func(RTPCodecCapability) (rtpv3.Payloader, error) {
+			attempts++
+			if attempts == 1 {
+				return nil, errPayloaderBoom
+			}
+
+			return &customCodecPayloader{}, nil
+		}),
+	)
 	require.NoError(t, err)
 
-	sample.rtpTrack.mu.Lock()
-	sample.rtpTrack.payloader = func(_ RTPCodecCapability) (rtp.Payloader, error) {
-		return nil, errPayloaderBoom
-	}
-	sample.rtpTrack.mu.Unlock()
+	failed := &recordingTrackWriter{}
+	ctx := sampleTrackContext("failed", failed)
+	_, err = track.Bind(ctx)
+	require.ErrorIs(t, err, errPayloaderBoom)
+	require.ErrorIs(t, track.Unbind(ctx), ErrUnbindFailed)
 
-	_, bindErr := sample.Bind(dummyTrackLocalContext{id: "ctx-1"})
-	require.ErrorIs(t, bindErr, errPayloaderBoom)
-
-	sample.rtpTrack.mu.RLock()
-	defer sample.rtpTrack.mu.RUnlock()
-	require.Nil(t, sample.packetizer)
-}
-
-type fakePacketizer struct {
-	skipCalls  int
-	lastSample uint32
-
-	packetizeCalls int
-}
-
-func (f *fakePacketizer) SkipSamples(n uint32) { f.skipCalls++; f.lastSample = n }
-func (f *fakePacketizer) GeneratePadding(samples uint32) []*rtp.Packet {
-	f.packetizeCalls++
-	f.lastSample = samples
-
-	return []*rtp.Packet{{}, {}}
-}
-func (f *fakePacketizer) EnableAbsSendTime(value int) {}
-func (f *fakePacketizer) Packetize(_ []byte, _ uint32) []*rtp.Packet {
-	f.packetizeCalls++
-
-	return []*rtp.Packet{
-		{Payload: []byte{0x01}},
-		{Payload: []byte{0x02}},
-	}
+	writer := &recordingTrackWriter{}
+	_, err = track.Bind(sampleTrackContext("retry", writer))
+	require.NoError(t, err)
+	require.NoError(t, track.WriteSample(media.Sample{Data: []byte{1}}))
+	require.Empty(t, failed.packets)
+	require.Len(t, writer.packets, 1)
+	require.Equal(t, []byte{1}, writer.packets[0].Payload)
 }
 
 func Test_TrackLocalStaticSample_WriteSample_AppendErrors(t *testing.T) {
-	testSample, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+	require.NoError(t, err)
+	_, err = track.Bind(sampleTrackContext("first", &recordingTrackWriter{err: errWriteBoom}))
+	require.NoError(t, err)
+	_, err = track.Bind(sampleTrackContext("second", &recordingTrackWriter{err: io.ErrClosedPipe}))
+	require.NoError(t, err)
+	writer := &recordingTrackWriter{}
+	_, err = track.Bind(sampleTrackContext("healthy", writer))
 	require.NoError(t, err)
 
-	testSample.rtpTrack.mu.Lock()
-	testSample.rtpTrack.bindings = []trackBinding{{
-		id:          "b1",
-		ssrc:        0x1234,
-		payloadType: 96,
-		writeStream: errWriter{},
-	}}
-	testSample.rtpTrack.mu.Unlock()
-
-	fp := &fakePacketizer{}
-	testSample.rtpTrack.mu.Lock()
-	testSample.packetizer = fp
-	testSample.sequencer = rtp.NewRandomSequencer()
-	testSample.clockRate = 48000
-	testSample.rtpTrack.mu.Unlock()
-
-	in := media.Sample{
-		Data:               []byte("hi"),
-		Duration:           20 * time.Millisecond,
-		PrevDroppedPackets: 3,
+	err = track.WriteSample(media.Sample{
+		Data: make([]byte, outboundMTU), Duration: 20 * time.Millisecond, PrevDroppedPackets: 3,
+	})
+	require.ErrorIs(t, err, errWriteBoom)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Len(t, writer.packets, 2)
+	for i, packet := range writer.packets {
+		assert.Equal(t, uint16(3+i), packet.SequenceNumber) //nolint:gosec // Two fragments.
+		assert.Equal(t, uint32(3*1800), packet.Timestamp)
+		assert.Equal(t, i == 1, packet.Marker)
+		assert.Equal(t, uint32(0x1234), packet.SSRC)
+		assert.Equal(t, uint8(96), packet.PayloadType)
 	}
-
-	err = testSample.WriteSample(in)
-
-	require.Error(t, err)
-	require.Contains(t, err.Error(), errWriteBoom.Error())
-
-	require.Equal(t, 1, fp.skipCalls)
-	require.Equal(t, uint32(960*3), fp.lastSample)
-
-	require.Equal(t, 1, fp.packetizeCalls)
 }
 
-func Test_TrackLocalStaticSample_GeneratePadding_PacketizerNil_ReturnsNil(t *testing.T) {
-	s, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+func bindPCMUTrack(t *testing.T, writer TrackLocalWriter) *TrackLocalStaticSample {
+	t.Helper()
+
+	codec := RTPCodecCapability{MimeType: MimeTypePCMU, ClockRate: 8000, Channels: 1}
+	track, err := NewTrackLocalStaticSample(codec, "audio", "pion")
+	require.NoError(t, err)
+	ctx := sampleTrackContext("audio", writer)
+	ctx.params.Codecs[0] = RTPCodecParameters{RTPCodecCapability: codec, PayloadType: 0}
+	_, err = track.Bind(ctx)
 	require.NoError(t, err)
 
-	err = s.GeneratePadding(10)
+	return track
+}
+
+func Test_TrackLocalStaticSample_WriteSample_RejectedMetadata(t *testing.T) {
+	writer := &recordingTrackWriter{}
+	track := bindPCMUTrack(t, writer)
+	sample := media.Sample{
+		Data: []byte{1}, Duration: time.Millisecond, PrevDroppedPackets: 2,
+		Metadata: codecs.AV1Metadata{},
+	}
+	require.Error(t, track.WriteSample(sample))
+	require.Empty(t, writer.packets)
+
+	sample.Metadata = codecs.AudioMetadata{}
+	require.NoError(t, track.WriteSample(sample))
+	require.Len(t, writer.packets, 1)
+	assert.Equal(t, uint16(2), writer.packets[0].SequenceNumber)
+	assert.Equal(t, uint32(16), writer.packets[0].Timestamp)
+}
+
+func Test_TrackLocalStaticSample_WriteSample_AudioFragments(t *testing.T) {
+	writer := &recordingTrackWriter{}
+	track := bindPCMUTrack(t, writer)
+
+	data := make([]byte, 1200)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	expected := bytes.Clone(data)
+	require.NoError(t, track.WriteSample(media.Sample{
+		Data: data, Duration: 150 * time.Millisecond, Metadata: codecs.AudioMetadata{TalkspurtStart: true},
+	}))
+	require.Len(t, writer.packets, 2)
+	clear(data)
+	require.NoError(t, track.WriteSample(media.Sample{Data: []byte{0x77}, Duration: time.Millisecond}))
+	require.Len(t, writer.packets, 3)
+	first, second, next := writer.packets[0], writer.packets[1], writer.packets[2]
+	assert.Equal(t, uint16(0), first.SequenceNumber)
+	assert.Equal(t, uint32(0), first.Timestamp)
+	assert.True(t, first.Marker)
+	assert.Equal(t, len(first.Payload), int(second.Timestamp))
+	assert.False(t, second.Marker)
+	split := len(first.Payload)
+	require.Positive(t, split)
+	require.Less(t, split, len(expected))
+	assert.Equal(t, expected[:split], first.Payload)
+	assert.Equal(t, expected[split:], second.Payload)
+	assert.Equal(t, uint32(1200), next.Timestamp)
+	assert.False(t, next.Marker)
+	assert.Equal(t, []byte{0x77}, next.Payload)
+}
+
+func Test_TrackLocalStaticSample_GeneratePadding(t *testing.T) {
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
 	require.NoError(t, err)
+	require.NoError(t, track.GeneratePadding(10))
+
+	writer := &recordingTrackWriter{}
+	ctx := sampleTrackContext("video", writer)
+	ctx.sampleState.sequenceNumber = math.MaxUint16
+	_, err = track.Bind(ctx)
+	require.NoError(t, err)
+	require.NoError(t, track.GeneratePadding(0))
+	require.NoError(t, track.GeneratePadding(2))
+	sample := media.Sample{Data: []byte{1}, Duration: 20 * time.Millisecond}
+	require.NoError(t, track.WriteSample(sample))
+	require.NoError(t, track.GeneratePadding(1))
+	require.NoError(t, track.WriteSample(sample))
+
+	require.Len(t, writer.packets, 5)
+	for i, packet := range writer.packets {
+		assert.Equal(t, []uint16{65535, 0, 1, 2, 3}[i], packet.SequenceNumber)
+		assert.Equal(t, []uint32{0, 0, 0, 1800, 1800}[i], packet.Timestamp)
+		if i == 2 || i == 4 {
+			assert.False(t, packet.Padding)
+			assert.True(t, packet.Marker)
+
+			continue
+		}
+		assert.True(t, packet.Padding)
+		assert.False(t, packet.Marker)
+		assert.Equal(t, byte(255), packet.Header.PaddingSize)
+		assert.Empty(t, packet.Payload)
+	}
 }
 
 func Test_TrackLocalStaticSample_GeneratePadding_AppendsAndReturnsError(t *testing.T) {
-	testSample, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+	require.NoError(t, err)
+	_, err = track.Bind(sampleTrackContext("failed", &recordingTrackWriter{err: errWriteBoom}))
+	require.NoError(t, err)
+	writer := &recordingTrackWriter{}
+	_, err = track.Bind(sampleTrackContext("healthy", writer))
 	require.NoError(t, err)
 
-	testSample.rtpTrack.mu.Lock()
-	testSample.rtpTrack.bindings = []trackBinding{{
-		id:          "b1",
-		ssrc:        0x1234,
-		payloadType: 96,
-		writeStream: errWriter{},
-	}}
-
-	fp := &fakePacketizer{}
-	testSample.packetizer = fp
-	testSample.rtpTrack.mu.Unlock()
-
-	err = testSample.GeneratePadding(7)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), errWriteBoom.Error())
-
-	require.Equal(t, 1, fp.packetizeCalls)
-	require.Equal(t, uint32(7), fp.lastSample)
+	require.ErrorIs(t, track.GeneratePadding(7), errWriteBoom)
+	require.Len(t, writer.packets, 7)
 }
 
 func Test_TrackRemote_Msid(t *testing.T) {
@@ -811,111 +772,44 @@ func TestBaseTrackLocalContext_HeaderExtensions_NilWhenUnset(t *testing.T) {
 }
 
 func TestTrackLocalStaticSample_WriteSample_NoTimestampDrift(t *testing.T) {
-	const clockRate = uint32(90000)
-	frameDuration := time.Second / 60
-	totalDuration := time.Hour
-	numFrames := int(totalDuration / frameDuration)
-
-	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8, ClockRate: clockRate}, "video", "pion")
-	assert.NoError(t, err)
-
-	pack := &countingPacketizer{}
-
-	track.rtpTrack.mu.Lock()
-	track.packetizer = pack
-	track.clockRate = float64(clockRate)
-	track.sequencer = rtp.NewRandomSequencer()
-	track.rtpTrack.mu.Unlock()
-
-	for range numFrames {
-		err := track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: frameDuration})
-		assert.NoError(t, err)
-	}
-
-	expected := (uint64(numFrames) * uint64(frameDuration.Nanoseconds()) * uint64(clockRate)) / 1e9 //nolint:gosec
-	got := pack.totalSamples
-
-	var drift uint64
-	if got > expected {
-		drift = got - expected
-	} else {
-		drift = expected - got
-	}
-
-	t.Logf("frames=%d frameDuration=%s expectedTicks=%d gotTicks=%d driftTicks=%d driftSeconds=%.6f", numFrames, frameDuration, expected, got, drift, float64(drift)/float64(clockRate))
-
-	assert.LessOrEqual(t, drift, uint64(1), "timestamp drift should be negligible")
+	testSampleTimestamps(t, false)
 }
 
 func TestTrackLocalStaticSample_WriteSample_DroppedPackets_NoDrift(t *testing.T) {
-	const clockRate = uint32(90000)
-	frameDuration := time.Second / 60
-	totalDuration := time.Hour
-	numFrames := int(totalDuration / frameDuration)
-	tickF := frameDuration.Seconds() * float64(clockRate)
+	testSampleTimestamps(t, true)
+}
 
-	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8, ClockRate: clockRate}, "video", "pion")
-	assert.NoError(t, err)
+func testSampleTimestamps(t *testing.T, withDrops bool) {
+	t.Helper()
 
-	pack := &countingPacketizer{}
+	const frameDuration = time.Second / 60
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+	require.NoError(t, err)
+	writer := &recordingTrackWriter{}
+	codec, err := track.Bind(sampleTrackContext("video", writer))
+	require.NoError(t, err)
 
-	track.rtpTrack.mu.Lock()
-	track.packetizer = pack
-	track.clockRate = float64(clockRate)
-	track.sequencer = rtp.NewRandomSequencer()
-	track.rtpTrack.mu.Unlock()
-
-	var expectedTotal uint64
-	var remainder float64
-
-	for i := range numFrames {
-		var drops uint16
-		if (i+1)%300 == 0 {
-			drops = uint16((i/300)%3 + 1) //nolint:gosec
+	var elapsed time.Duration
+	var nextSequence uint16
+	sample := media.Sample{Data: []byte{0}, Duration: frameDuration}
+	for i := range int(time.Hour / frameDuration) {
+		sample.PrevDroppedPackets = 0
+		if withDrops && (i+1)%300 == 0 {
+			sample.PrevDroppedPackets = uint16((i/300)%3 + 1) //nolint:gosec // Between one and three.
+		}
+		writer.packets = writer.packets[:0]
+		if err = track.WriteSample(sample); err != nil {
+			require.NoError(t, err)
 		}
 
-		if drops > 0 {
-			dropTotal := tickF*float64(drops) + remainder
-			dropTicks := uint32(dropTotal)
-			remainder = dropTotal - float64(dropTicks)
-			expectedTotal += uint64(dropTicks)
-		}
-
-		curTotal := tickF + remainder
-		curTicks := uint32(curTotal)
-		remainder = curTotal - float64(curTicks)
-		expectedTotal += uint64(curTicks)
-
-		err := track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: frameDuration, PrevDroppedPackets: drops})
-		assert.NoError(t, err)
+		elapsed += frameDuration * (1 + time.Duration(sample.PrevDroppedPackets))
+		nextSequence += 1 + sample.PrevDroppedPackets
 	}
 
-	got := pack.totalSamples
-
-	var drift uint64
-	if got > expectedTotal {
-		drift = got - expectedTotal
-	} else {
-		drift = expectedTotal - got
-	}
-
-	t.Logf("frames=%d frameDuration=%s expectedTicks=%d gotTicks=%d driftTicks=%d driftSeconds=%.6f", numFrames, frameDuration, expectedTotal, got, drift, float64(drift)/float64(clockRate))
-
-	assert.LessOrEqual(t, drift, uint64(1), "timestamp drift with drops should be negligible")
-}
-
-type countingPacketizer struct {
-	totalSamples uint64
-}
-
-func (p *countingPacketizer) Packetize(payload []byte, samples uint32) []*rtp.Packet {
-	p.totalSamples += uint64(samples)
-
-	return nil
-}
-
-func (p *countingPacketizer) GeneratePadding(samples uint32) []*rtp.Packet { return nil }
-func (p *countingPacketizer) EnableAbsSendTime(value int)                  {}
-func (p *countingPacketizer) SkipSamples(skippedSamples uint32) {
-	p.totalSamples += uint64(skippedSamples)
+	writer.packets = writer.packets[:0]
+	require.NoError(t, track.WriteSample(media.Sample{Data: []byte{1}}))
+	require.Len(t, writer.packets, 1)
+	expected := elapsed.Nanoseconds() * int64(codec.ClockRate) / int64(time.Second)
+	assert.Equal(t, expected, int64(writer.packets[0].Timestamp))
+	assert.Equal(t, nextSequence, writer.packets[0].SequenceNumber)
 }

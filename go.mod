@@ -13,6 +13,7 @@ require (
 	github.com/pion/randutil v0.1.0
 	github.com/pion/rtcp v1.2.20
 	github.com/pion/rtp v1.10.6
+	github.com/pion/rtp/v3 v3.0.0-20261211212519-27ac5f3d50a8
 	github.com/pion/sctp v1.12.3
 	github.com/pion/sdp/v3 v3.0.20
 	github.com/pion/srtp/v3 v3.1.3

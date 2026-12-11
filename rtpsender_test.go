@@ -14,9 +14,12 @@ import (
 	"time"
 
 	"github.com/pion/interceptor"
+	mock_interceptor "github.com/pion/interceptor/pkg/mock"
+	"github.com/pion/rtp"
 	"github.com/pion/transport/v5/test"
 	"github.com/pion/webrtc/v5/pkg/media"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_RTPSender_ReplaceTrack(t *testing.T) { //nolint:cyclop
@@ -26,10 +29,7 @@ func Test_RTPSender_ReplaceTrack(t *testing.T) { //nolint:cyclop
 	report := test.CheckRoutines(t)
 	defer report()
 
-	s := SettingEngine{}
-	s.DisableSRTPReplayProtection(true)
-
-	sender, receiver, err := NewAPI(WithSettingEngine(s)).newPair(Configuration{})
+	sender, receiver, err := newPair()
 	assert.NoError(t, err)
 
 	trackA, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
@@ -98,6 +98,49 @@ func Test_RTPSender_ReplaceTrack(t *testing.T) { //nolint:cyclop
 	}()
 
 	closePairNow(t, sender, receiver)
+}
+
+func Test_RTPSender_ReplaceTrack_SampleContinuity(t *testing.T) {
+	var headers []rtp.Header
+	api := NewAPI()
+	api.interceptor = &mock_interceptor.Interceptor{
+		BindLocalStreamFn: func(*interceptor.StreamInfo, interceptor.RTPWriter) interceptor.RTPWriter {
+			return interceptor.RTPWriterFunc(func(h *rtp.Header, payload []byte, _ interceptor.Attributes) (int, error) {
+				headers = append(headers, h.Clone())
+
+				return len(payload), nil
+			})
+		},
+	}
+	codec := RTPCodecCapability{MimeType: MimeTypeVP8}
+	first, err := NewTrackLocalStaticSample(codec, "first", "pion")
+	require.NoError(t, err)
+	next, err := NewTrackLocalStaticSample(codec, "next", "pion")
+	require.NoError(t, err)
+	sender, err := api.NewRTPSender(first, &DTLSTransport{api: api})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sender.Stop()) })
+	require.NoError(t, sender.Send(sender.GetParameters()))
+
+	sample := media.Sample{Data: []byte{0xaa}, Duration: 10 * time.Millisecond}
+	require.NoError(t, first.WriteSample(sample))
+	require.NoError(t, first.GeneratePadding(1))
+	require.NoError(t, sender.ReplaceTrack(next))
+	require.NoError(t, next.WriteSample(sample))
+	require.NoError(t, sender.ReplaceTrack(nil))
+	require.NoError(t, next.WriteSample(sample))
+	require.NoError(t, sender.ReplaceTrack(first))
+	require.NoError(t, first.WriteSample(sample))
+
+	require.Len(t, headers, 4)
+	sequence := headers[0].SequenceNumber
+	for i, offset := range []uint32{0, 900, 900, 1800} {
+		assert.Equal(t, headers[0].SSRC, headers[i].SSRC)
+		assert.Equal(t, sequence, headers[i].SequenceNumber)
+		assert.Equal(t, headers[0].Timestamp+offset, headers[i].Timestamp)
+		assert.Equal(t, i == 1, headers[i].Padding)
+		sequence++
+	}
 }
 
 func Test_RTPSender_GetParameters(t *testing.T) {

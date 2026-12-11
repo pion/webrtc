@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -270,21 +271,13 @@ func (r *RTPSender) ReplaceTrack(track TrackLocal) error { //nolint:cyclop
 		return nil
 	}
 
-	params := r.api.mediaEngine.getRTPParametersByKind(
-		track.Kind(),
-		[]RTPTransceiverDirection{RTPTransceiverDirectionSendonly},
-	)
-
-	// If we reach this point in the routine, there is only 1 track encoding
-	codec, err := track.Bind(&baseTrackLocalContext{
-		id:              context.ID(),
-		params:          params,
-		ssrc:            context.SSRC(),
-		ssrcRTX:         context.SSRCRetransmission(),
-		ssrcFEC:         context.SSRCForwardErrorCorrection(),
-		writeStream:     context.WriteStream(),
-		rtcpInterceptor: context.RTCPReader(),
-	})
+	// Preserve the original context if Bind fails.
+	next := *context
+	next.params = RTPParameters{
+		Codecs:           r.api.mediaEngine.getCodecsByKind(track.Kind()),
+		HeaderExtensions: slices.Clone(context.params.HeaderExtensions),
+	}
+	codec, err := track.Bind(&next)
 	if err != nil {
 		if replacedTrack != nil {
 			if _, reBindErr := replacedTrack.Bind(context); reBindErr != nil {
@@ -295,11 +288,8 @@ func (r *RTPSender) ReplaceTrack(track TrackLocal) error { //nolint:cyclop
 		return err
 	}
 
-	// Codec has changed
-	if r.payloadType != codec.PayloadType {
-		context.params.Codecs = []RTPCodecParameters{codec}
-	}
-
+	next.params.Codecs = []RTPCodecParameters{codec}
+	r.trackEncodings[0].context = &next
 	r.trackEncodings[0].track = track
 
 	return nil
@@ -330,10 +320,10 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 			stopErr:   io.ErrClosedPipe,
 		}
 		writeStream := &interceptorToTrackLocalWriter{}
-		rtpParameters := r.api.mediaEngine.getRTPParametersByKind(
-			trackEncoding.track.Kind(),
-			[]RTPTransceiverDirection{RTPTransceiverDirectionSendonly},
-		)
+		rtpParameters := RTPParameters{
+			Codecs:           r.api.mediaEngine.getCodecsByKind(trackEncoding.track.Kind()),
+			HeaderExtensions: slices.Clone(parameters.HeaderExtensions),
+		}
 
 		trackEncoding.srtpStream = srtpStream
 		trackEncoding.ssrc = parameters.Encodings[idx].SSRC
@@ -349,6 +339,7 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 			),
 		)
 		trackEncoding.context = &baseTrackLocalContext{
+			sampleState:     newSampleSendState(),
 			id:              r.id,
 			params:          rtpParameters,
 			ssrc:            parameters.Encodings[idx].SSRC,
