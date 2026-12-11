@@ -13,8 +13,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/pion/rtp"
-	"github.com/pion/rtp/codecs"
+	"github.com/pion/rtp/v3"
+	"github.com/pion/rtp/v3/codecs"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v5/internal/fmtp"
 )

@@ -6,9 +6,12 @@
 package webrtc
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	"github.com/pion/randutil"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
+	rtpv3 "github.com/pion/rtp/v3"
 	"github.com/pion/webrtc/v5/internal/util"
 )
 
@@ -270,21 +274,16 @@ func (r *RTPSender) ReplaceTrack(track TrackLocal) error { //nolint:cyclop
 		return nil
 	}
 
-	params := r.api.mediaEngine.getRTPParametersByKind(
-		track.Kind(),
-		[]RTPTransceiverDirection{RTPTransceiverDirectionSendonly},
-	)
-
-	// If we reach this point in the routine, there is only 1 track encoding
-	codec, err := track.Bind(&baseTrackLocalContext{
-		id:              context.ID(),
-		params:          params,
-		ssrc:            context.SSRC(),
-		ssrcRTX:         context.SSRCRetransmission(),
-		ssrcFEC:         context.SSRCForwardErrorCorrection(),
-		writeStream:     context.WriteStream(),
-		rtcpInterceptor: context.RTCPReader(),
-	})
+	// Preserve the original context if Bind fails.
+	next := *context
+	if previous, ok := replacedTrack.(*TrackLocalStaticRTP); !ok || previous != track {
+		next.rtpState.source = rtpSourceState{}
+	}
+	next.params = RTPParameters{
+		Codecs:           r.api.mediaEngine.getCodecsByKind(track.Kind()),
+		HeaderExtensions: slices.Clone(context.params.HeaderExtensions),
+	}
+	codec, err := track.Bind(&next)
 	if err != nil {
 		if replacedTrack != nil {
 			if _, reBindErr := replacedTrack.Bind(context); reBindErr != nil {
@@ -295,11 +294,8 @@ func (r *RTPSender) ReplaceTrack(track TrackLocal) error { //nolint:cyclop
 		return err
 	}
 
-	// Codec has changed
-	if r.payloadType != codec.PayloadType {
-		context.params.Codecs = []RTPCodecParameters{codec}
-	}
-
+	next.params.Codecs = []RTPCodecParameters{codec}
+	r.trackEncodings[0].context = &next
 	r.trackEncodings[0].track = track
 
 	return nil
@@ -330,10 +326,10 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 			stopErr:   io.ErrClosedPipe,
 		}
 		writeStream := &interceptorToTrackLocalWriter{}
-		rtpParameters := r.api.mediaEngine.getRTPParametersByKind(
-			trackEncoding.track.Kind(),
-			[]RTPTransceiverDirection{RTPTransceiverDirectionSendonly},
-		)
+		rtpParameters := RTPParameters{
+			Codecs:           r.api.mediaEngine.getCodecsByKind(trackEncoding.track.Kind()),
+			HeaderExtensions: slices.Clone(parameters.HeaderExtensions),
+		}
 
 		trackEncoding.srtpStream = srtpStream
 		trackEncoding.ssrc = parameters.Encodings[idx].SSRC
@@ -349,6 +345,7 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 			),
 		)
 		trackEncoding.context = &baseTrackLocalContext{
+			rtpState:        newRTPSendState(rtpParameters.HeaderExtensions),
 			id:              r.id,
 			params:          rtpParameters,
 			ssrc:            parameters.Encodings[idx].SSRC,
@@ -633,4 +630,87 @@ func (r *RTPSender) configureRTXAndFEC() {
 			trackEncoding.ssrcFEC = SSRC(0)
 		}
 	}
+}
+
+func newRTPSendState(extensions []RTPHeaderExtensionParameter) rtpSendState {
+	state := rtpSendState{
+		// Avoid early SRTP rollover.
+		sequenceNumber: uint16(util.RandUint32() & math.MaxInt16),
+		timestamp:      util.RandUint32(),
+		extensionIDs:   make(map[string]uint8, len(extensions)),
+	}
+	for _, ext := range extensions {
+		if ext.ID < 1 || ext.ID > math.MaxUint8 {
+			continue
+		}
+		state.extensionIDs[ext.URI] = uint8(ext.ID) //nolint:gosec // Range checked above.
+		state.twoByteExtensions = state.twoByteExtensions || ext.ID > 14
+	}
+
+	return state
+}
+
+func (s *rtpSendState) advance(ticks float64) {
+	whole, fraction := math.Modf(s.remainder + ticks)
+	s.remainder = fraction
+	s.timestamp += uint32(whole)
+}
+
+func (s *rtpSendState) translateRTP(header *rtp.Header) bool {
+	source := &s.source
+	if !source.initialized {
+		if !s.started {
+			s.sequenceNumber = header.SequenceNumber
+			s.timestamp = header.Timestamp
+			source.history = math.MaxUint16
+		}
+		source.initialized = true
+		source.sequenceOffset = s.sequenceNumber - header.SequenceNumber
+		source.timestampOffset = s.timestamp - header.Timestamp
+		source.lastTimestamp = s.timestamp
+		s.started = true
+		s.remainder = 0
+		s.timestamp++
+	}
+
+	header.SequenceNumber += source.sequenceOffset
+	header.Timestamp += source.timestampOffset
+	gap := header.SequenceNumber - s.sequenceNumber
+	if gap > math.MaxInt16 {
+		// Drop late packets that overlap the previous source.
+		return s.sequenceNumber-header.SequenceNumber <= source.history
+	}
+	if source.history <= math.MaxInt16 {
+		source.history += gap + 1
+	}
+	s.sequenceNumber = header.SequenceNumber + 1
+	if step := header.Timestamp - source.lastTimestamp; step > 0 && step <= math.MaxInt32 {
+		source.lastTimestamp = header.Timestamp
+		s.timestamp = header.Timestamp + step
+	}
+
+	return true
+}
+
+func (s *rtpSendState) setExtensions(header *rtp.Header, extensions []rtpv3.PayloadExtension) error {
+	// Interceptors may add high extension IDs, even on padding packets.
+	if s.twoByteExtensions && (!header.Extension || header.ExtensionProfile == rtp.ExtensionProfileOneByte) {
+		header.Extension = true
+		header.ExtensionProfile = rtp.ExtensionProfileTwoByte
+	}
+	for _, ext := range extensions {
+		id, ok := s.extensionIDs[ext.URI]
+		if !ok {
+			continue
+		}
+		if len(ext.Payload) == 0 || len(ext.Payload) > 16 {
+			header.Extension = true
+			header.ExtensionProfile = rtp.ExtensionProfileTwoByte
+		}
+		if err := header.SetExtension(id, bytes.Clone(ext.Payload)); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
