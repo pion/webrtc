@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -270,21 +272,19 @@ func (r *RTPSender) ReplaceTrack(track TrackLocal) error { //nolint:cyclop
 		return nil
 	}
 
-	params := r.api.mediaEngine.getRTPParametersByKind(
-		track.Kind(),
-		[]RTPTransceiverDirection{RTPTransceiverDirectionSendonly},
-	)
-
-	// If we reach this point in the routine, there is only 1 track encoding
-	codec, err := track.Bind(&baseTrackLocalContext{
-		id:              context.ID(),
-		params:          params,
-		ssrc:            context.SSRC(),
-		ssrcRTX:         context.SSRCRetransmission(),
-		ssrcFEC:         context.SSRCForwardErrorCorrection(),
-		writeStream:     context.WriteStream(),
-		rtcpInterceptor: context.RTCPReader(),
-	})
+	// Preserve the original context if Bind fails.
+	next := *context
+	next.writeStream = context.writeStream.clone()
+	if previous, ok := replacedTrack.(*TrackLocalStaticRTP); !ok || previous != track {
+		next.writeStream.state.replaceSource(r.kind, context.params.Codecs[0].ClockRate)
+	}
+	if r.rtpTransceiver != nil {
+		next.params = r.api.mediaEngine.getRTPParametersByKind(r.kind, []RTPTransceiverDirection{RTPTransceiverDirectionSendonly})
+	} else {
+		next.params.Codecs = r.api.mediaEngine.getCodecsByKind(r.kind)
+		next.params.HeaderExtensions = slices.Clone(context.params.HeaderExtensions)
+	}
+	codec, err := track.Bind(&next)
 	if err != nil {
 		if replacedTrack != nil {
 			if _, reBindErr := replacedTrack.Bind(context); reBindErr != nil {
@@ -295,11 +295,8 @@ func (r *RTPSender) ReplaceTrack(track TrackLocal) error { //nolint:cyclop
 		return err
 	}
 
-	// Codec has changed
-	if r.payloadType != codec.PayloadType {
-		context.params.Codecs = []RTPCodecParameters{codec}
-	}
-
+	next.params.Codecs = []RTPCodecParameters{codec}
+	r.trackEncodings[0].context = &next
 	r.trackEncodings[0].track = track
 
 	return nil
@@ -329,11 +326,11 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 			stopped:   r.stopCalled,
 			stopErr:   io.ErrClosedPipe,
 		}
-		writeStream := &interceptorToTrackLocalWriter{}
-		rtpParameters := r.api.mediaEngine.getRTPParametersByKind(
-			trackEncoding.track.Kind(),
-			[]RTPTransceiverDirection{RTPTransceiverDirectionSendonly},
-		)
+		writeStream := &interceptorToTrackLocalWriter{state: newRTPSendState()}
+		rtpParameters := RTPParameters{
+			Codecs:           r.api.mediaEngine.getCodecsByKind(trackEncoding.track.Kind()),
+			HeaderExtensions: slices.Clone(parameters.HeaderExtensions),
+		}
 
 		trackEncoding.srtpStream = srtpStream
 		trackEncoding.ssrc = parameters.Encodings[idx].SSRC
@@ -383,7 +380,9 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 			}),
 		)
 
-		writeStream.interceptor.Store(rtpInterceptor)
+		writeStream.mu.Lock()
+		writeStream.interceptor = rtpInterceptor
+		writeStream.mu.Unlock()
 	}
 
 	close(r.sendCalled)
@@ -633,4 +632,89 @@ func (r *RTPSender) configureRTXAndFEC() {
 			trackEncoding.ssrcFEC = SSRC(0)
 		}
 	}
+}
+
+func newRTPSendState() rtpSendState {
+	return rtpSendState{
+		// Avoid early SRTP rollover.
+		sequenceNumber: uint16(util.RandUint32() & math.MaxInt16),
+		timestamp:      util.RandUint32(),
+	}
+}
+
+func (s *rtpSendState) advance(ticks float64) {
+	whole, fraction := math.Modf(s.remainder + ticks)
+	s.remainder = fraction
+	s.timestamp += uint32(whole)
+}
+
+func (i *interceptorToTrackLocalWriter) clone() *interceptorToTrackLocalWriter {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	return &interceptorToTrackLocalWriter{interceptor: i.interceptor, state: i.state}
+}
+
+// Raw RTP timestamps mark the start of a packet. Estimate its end only
+// when changing sources. Sample tracks already advanced by the exact duration.
+func (s *rtpSendState) replaceSource(kind RTPCodecType, clockRate uint32) {
+	src := &s.source
+	if !src.initialized {
+		return
+	}
+
+	step := src.step
+	if kind == RTPCodecTypeAudio {
+		// One long interval can include silence. Accept a longer packet
+		// duration only after seeing it twice.
+		if src.priorStep != 0 {
+			step = min(step, src.priorStep)
+		}
+		// With no cadence or a gap beyond 120 ms, assume 20 ms of audio.
+		if step == 0 || step > clockRate*120/1000 {
+			step = clockRate * 20 / 1000
+		}
+	} else if step == 0 {
+		// A video frame can span several packets.
+		step = src.lastDelta
+	}
+	s.timestamp += max(1, step)
+	s.source = rtpSourceState{}
+}
+
+func (s *rtpSendState) translateRTP(header *rtp.Header) bool {
+	source := &s.source
+	if !source.initialized {
+		if !s.started {
+			s.sequenceNumber = header.SequenceNumber
+			s.timestamp = header.Timestamp
+			source.history = math.MaxUint16
+		}
+		source.initialized = true
+		source.sequenceOffset = s.sequenceNumber - header.SequenceNumber
+		source.timestampOffset = s.timestamp - header.Timestamp
+		s.started = true
+		s.remainder = 0
+	}
+
+	header.SequenceNumber += source.sequenceOffset
+	header.Timestamp += source.timestampOffset
+	gap := header.SequenceNumber - s.sequenceNumber
+	if gap > math.MaxInt16 {
+		// Drop late packets that overlap the previous source.
+		return s.sequenceNumber-header.SequenceNumber <= source.history
+	}
+	if source.history <= math.MaxInt16 {
+		source.history += gap + 1
+	}
+	s.sequenceNumber = header.SequenceNumber + 1
+	if step := header.Timestamp - s.timestamp; step > 0 && step <= math.MaxInt32 {
+		if gap == 0 {
+			source.priorStep, source.step = source.step, step
+		}
+		source.lastDelta = step
+		s.timestamp = header.Timestamp
+	}
+
+	return true
 }

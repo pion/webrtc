@@ -4,6 +4,8 @@
 package webrtc
 
 import (
+	"sync"
+
 	"github.com/pion/interceptor"
 	"github.com/pion/rtp"
 )
@@ -48,11 +50,39 @@ type TrackLocalContext interface {
 	RTCPReader() interceptor.RTCPReader
 }
 
+// rtpSendState belongs to one sender encoding.
+type rtpSendState struct {
+	sequenceNumber uint16
+	timestamp      uint32
+	remainder      float64
+	started        bool
+	source         rtpSourceState
+
+	payloadBudget int
+}
+
+type rtpSourceState struct {
+	initialized     bool
+	sequenceOffset  uint16
+	timestampOffset uint32
+	lastDelta       uint32
+	step, priorStep uint32 // Recent timestamp deltas between consecutive sequence numbers.
+	history         uint16
+}
+
+// interceptorToTrackLocalWriter translates raw RTP before it reaches the interceptor chain.
+type interceptorToTrackLocalWriter struct {
+	mu          sync.Mutex
+	interceptor interceptor.RTPWriter
+	state       rtpSendState
+	sample      bool // Sample tracks already sequence and timestamp their packets.
+}
+
 type baseTrackLocalContext struct {
 	id                     string
 	params                 RTPParameters
 	ssrc, ssrcRTX, ssrcFEC SSRC
-	writeStream            TrackLocalWriter
+	writeStream            *interceptorToTrackLocalWriter
 	rtcpInterceptor        interceptor.RTCPReader
 }
 
@@ -81,12 +111,6 @@ func (t *baseTrackLocalContext) SSRCRetransmission() SSRC {
 // SSRCForwardErrorCorrection returns the negotiated SSRC to send forward error correction for this track.
 func (t *baseTrackLocalContext) SSRCForwardErrorCorrection() SSRC {
 	return t.ssrcFEC
-}
-
-// WriteStream returns the WriteStream for this TrackLocal. The implementer writes the outbound
-// media packets to it.
-func (t *baseTrackLocalContext) WriteStream() TrackLocalWriter {
-	return t.writeStream
 }
 
 // ID is a unique identifier that is used for both Bind/Unbind.

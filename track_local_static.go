@@ -6,22 +6,25 @@
 package webrtc
 
 import (
+	"bytes"
 	"errors"
+	"io"
+	"math"
 	"strings"
 	"sync"
 
 	"github.com/pion/rtp"
+	rtpv3 "github.com/pion/rtp/v3"
+	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v5/pkg/media"
 )
 
-// trackBinding is a single bind for a Track
-// Bind can be called multiple times, this stores the
-// result for a single bind call so that it can be used when writing.
 type trackBinding struct {
 	id                          string
 	ssrc, ssrcRTX, ssrcFEC      SSRC
 	payloadType, payloadTypeRTX PayloadType
 	writeStream                 TrackLocalWriter
+	state                       *rtpSendState
 }
 
 // TrackLocalStaticRTP  is a TrackLocal that has a pre-set codec and accepts RTP Packets.
@@ -30,10 +33,8 @@ type TrackLocalStaticRTP struct {
 	mu                sync.RWMutex
 	bindings          []trackBinding
 	codec             RTPCodecCapability
-	payloader         func(RTPCodecCapability) (rtp.Payloader, error)
+	payloader         func(RTPCodecCapability) (rtpv3.Payloader, error)
 	id, rid, streamID string
-	initalTimestamp   *uint32
-	initialSeqNumber  *uint16
 }
 
 // NewTrackLocalStaticRTP returns a TrackLocalStaticRTP.
@@ -63,53 +64,68 @@ func WithRTPStreamID(rid string) func(*TrackLocalStaticRTP) {
 	}
 }
 
-// WithPayloader allows the user to override the Payloader.
-func WithPayloader(h func(RTPCodecCapability) (rtp.Payloader, error)) func(*TrackLocalStaticRTP) {
+// WithPayloader sets the payloader factory for a sample track.
+func WithPayloader(h func(RTPCodecCapability) (rtpv3.Payloader, error)) func(*TrackLocalStaticRTP) {
 	return func(s *TrackLocalStaticRTP) {
 		s.payloader = h
 	}
 }
 
-// WithRTPTimestamp set the initial RTP timestamp for the track.
-func WithRTPTimestamp(timestamp uint32) func(*TrackLocalStaticRTP) {
-	return func(s *TrackLocalStaticRTP) {
-		s.initalTimestamp = &timestamp
-	}
+// Bind selects the negotiated codec for this track.
+func (s *TrackLocalStaticRTP) Bind(ctx TrackLocalContext) (RTPCodecParameters, error) {
+	return s.bind(ctx, nil)
 }
 
-// WithRTPSequenceNumber sets the initial RTP sequence number for the track.
-func WithRTPSequenceNumber(sequenceNumber uint16) func(*TrackLocalStaticRTP) {
-	return func(s *TrackLocalStaticRTP) {
-		s.initialSeqNumber = &sequenceNumber
-	}
-}
-
-// Bind is called by the PeerConnection after negotiation is complete
-// This asserts that the code requested is supported by the remote peer.
-// If so it sets up all the state (SSRC and PayloadType) to have a call.
-func (s *TrackLocalStaticRTP) Bind(trackContext TrackLocalContext) (RTPCodecParameters, error) {
+func (s *TrackLocalStaticRTP) bind(ctx TrackLocalContext, sample *TrackLocalStaticSample) (RTPCodecParameters, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	parameters := RTPCodecParameters{RTPCodecCapability: s.codec}
-	if codec, matchType := codecParametersFuzzySearch(
-		parameters,
-		trackContext.CodecParameters(),
-	); matchType != codecMatchNone {
-		s.bindings = append(s.bindings, trackBinding{
-			ssrc:           trackContext.SSRC(),
-			ssrcRTX:        trackContext.SSRCRetransmission(),
-			ssrcFEC:        trackContext.SSRCForwardErrorCorrection(),
-			payloadType:    codec.PayloadType,
-			payloadTypeRTX: findRTXPayloadType(codec.PayloadType, trackContext.CodecParameters()),
-			writeStream:    trackContext.WriteStream(),
-			id:             trackContext.ID(),
-		})
-
-		return codec, nil
+	codecs := ctx.CodecParameters()
+	codec, match := codecParametersFuzzySearch(RTPCodecParameters{RTPCodecCapability: s.codec}, codecs)
+	if match == codecMatchNone {
+		return RTPCodecParameters{}, ErrUnsupportedCodec
 	}
 
-	return RTPCodecParameters{}, ErrUnsupportedCodec
+	binding := trackBinding{
+		id:             ctx.ID(),
+		ssrc:           ctx.SSRC(),
+		ssrcRTX:        ctx.SSRCRetransmission(),
+		ssrcFEC:        ctx.SSRCForwardErrorCorrection(),
+		payloadType:    codec.PayloadType,
+		payloadTypeRTX: findRTXPayloadType(codec.PayloadType, codecs),
+		writeStream:    ctx.WriteStream(),
+	}
+	if sample != nil {
+		if writer, ok := binding.writeStream.(*interceptorToTrackLocalWriter); ok {
+			writer.sample = true
+			binding.state = &writer.state
+		} else {
+			state := newRTPSendState()
+			binding.state = &state
+		}
+		binding.state.payloadBudget = samplePayloadBudget(ctx.HeaderExtensions())
+		if binding.state.payloadBudget <= 0 {
+			return codec, io.ErrShortBuffer
+		}
+	}
+	if sample != nil && sample.payloader == nil {
+		factory := s.payloader
+		if factory == nil {
+			factory = payloaderForCodec
+		}
+		payloader, err := factory(codec.RTPCodecCapability)
+		if err != nil {
+			return codec, err
+		}
+		if payloader == nil {
+			return codec, ErrNoPayloaderForCodec
+		}
+		sample.payloader = payloader
+		sample.clockRate = float64(codec.ClockRate)
+	}
+	s.bindings = append(s.bindings, binding)
+
+	return codec, nil
 }
 
 // Unbind implements the teardown logic when the track is no longer needed. This happens
@@ -121,6 +137,7 @@ func (s *TrackLocalStaticRTP) Unbind(t TrackLocalContext) error {
 	for i := range s.bindings {
 		if s.bindings[i].id == t.ID() {
 			s.bindings[i] = s.bindings[len(s.bindings)-1]
+			s.bindings[len(s.bindings)-1] = trackBinding{}
 			s.bindings = s.bindings[:len(s.bindings)-1]
 
 			return nil
@@ -238,12 +255,12 @@ func (s *TrackLocalStaticRTP) Write(b []byte) (n int, err error) {
 // TrackLocalStaticSample is a TrackLocal that has a pre-set codec and accepts Samples.
 // If you wish to send a RTP Packet use TrackLocalStaticRTP.
 type TrackLocalStaticSample struct {
-	mu         sync.Mutex
-	packetizer rtp.Packetizer
-	sequencer  rtp.Sequencer
-	rtpTrack   *TrackLocalStaticRTP
-	clockRate  float64
-	remainder  float64
+	rtpTrack *TrackLocalStaticRTP
+
+	// Guarded by rtpTrack.mu.
+	payloader rtpv3.Payloader
+	clockRate float64
+	payload   [outboundMTU - 12]byte
 }
 
 // NewTrackLocalStaticSample returns a TrackLocalStaticSample.
@@ -281,134 +298,139 @@ func (s *TrackLocalStaticSample) Codec() RTPCodecCapability {
 	return s.rtpTrack.Codec()
 }
 
-// Bind is called by the PeerConnection after negotiation is complete
-// This asserts that the code requested is supported by the remote peer.
-// If so it setups all the state (SSRC and PayloadType) to have a call.
-func (s *TrackLocalStaticSample) Bind(t TrackLocalContext) (RTPCodecParameters, error) {
-	codec, err := s.rtpTrack.Bind(t)
-	if err != nil {
-		return codec, err
-	}
-
-	s.rtpTrack.mu.Lock()
-	defer s.rtpTrack.mu.Unlock()
-
-	// We only need one packetizer
-	if s.packetizer != nil {
-		return codec, nil
-	}
-
-	payloadHandler := s.rtpTrack.payloader
-	if payloadHandler == nil {
-		payloadHandler = payloaderForCodec
-	}
-
-	payloader, err := payloadHandler(codec.RTPCodecCapability)
-	if err != nil {
-		return codec, err
-	}
-
-	options := []rtp.PacketizerOption{}
-
-	if s.rtpTrack.initalTimestamp != nil {
-		options = append(options, rtp.WithTimestamp(*s.rtpTrack.initalTimestamp))
-	}
-
-	if s.rtpTrack.initialSeqNumber != nil {
-		s.sequencer = rtp.NewFixedSequencer(*s.rtpTrack.initialSeqNumber)
-	}
-
-	if s.sequencer == nil {
-		s.sequencer = rtp.NewRandomSequencer()
-	}
-
-	s.packetizer = rtp.NewPacketizerWithOptions(
-		outboundMTU,
-		payloader,
-		s.sequencer,
-		codec.ClockRate,
-		options...,
-	)
-
-	s.clockRate = float64(codec.RTPCodecCapability.ClockRate)
-
-	return codec, nil
+// Bind connects a sample source to a negotiated RTP encoding.
+func (s *TrackLocalStaticSample) Bind(ctx TrackLocalContext) (RTPCodecParameters, error) {
+	return s.rtpTrack.bind(ctx, s)
 }
 
-// Unbind implements the teardown logic when the track is no longer needed. This happens
-// because a track has been stopped.
+// Unbind removes the encoding from the sample track.
 func (s *TrackLocalStaticSample) Unbind(t TrackLocalContext) error {
 	return s.rtpTrack.Unbind(t)
 }
 
-// WriteSample writes a Sample to the TrackLocalStaticSample
-// If one PeerConnection fails the packets will still be sent to
-// all PeerConnections. The error message will contain the ID of the failed
-// PeerConnections so you can remove them.
+func (b *trackBinding) writeFragment(fragment rtpv3.PayloadFragment, padding uint8) error {
+	header := rtp.Header{
+		Version:        2,
+		SSRC:           uint32(b.ssrc),
+		PayloadType:    uint8(b.payloadType),
+		SequenceNumber: b.state.sequenceNumber,
+		Timestamp:      b.state.timestamp + fragment.TimestampOffset,
+		Marker:         fragment.Marker,
+		Padding:        padding != 0,
+		PaddingSize:    padding,
+	}
+	if header.MarshalSize()+len(fragment.Payload)+int(padding) > outboundMTU {
+		return io.ErrShortBuffer
+	}
+
+	b.state.started = true
+	b.state.sequenceNumber++
+	_, err := b.writeStream.WriteRTP(&header, fragment.Payload)
+
+	return err
+}
+
+// Reserve room for the fixed-size extensions that can be added by interceptors.
+func samplePayloadBudget(extensions []RTPHeaderExtensionParameter) int {
+	size := 0
+	for _, ext := range extensions {
+		switch ext.URI {
+		case sdp.TransportCCURI:
+			size += 2 + rtp.TransportCCExtension{}.MarshalSize()
+		case sdp.ABSSendTimeURI:
+			size += 2 + rtp.AbsSendTimeExtension{}.MarshalSize()
+		case sdp.AudioLevelURI:
+			size += 2 + rtp.AudioLevelExtension{}.MarshalSize()
+		}
+	}
+	if size != 0 {
+		size = 4 + ((size + 3) &^ 3)
+	}
+
+	return outboundMTU - 12 - size
+}
+
+func (s *TrackLocalStaticSample) packetize(sample media.Sample, emit func(rtpv3.PayloadFragment)) error {
+	budget := len(s.payload)
+	for i := range s.rtpTrack.bindings {
+		budget = min(budget, s.rtpTrack.bindings[i].state.payloadBudget)
+	}
+	input := rtpv3.MediaSample{Payload: sample.Data, Metadata: sample.Metadata}
+
+	return s.payloader.PacketizeTo(s.payload[:budget:budget], input, func(fragment rtpv3.PayloadFragment) error {
+		if len(fragment.Extensions) != 0 {
+			return errors.ErrUnsupported
+		}
+		emit(fragment)
+
+		return nil
+	})
+}
+
+func (s *TrackLocalStaticSample) skipDropped(count uint16, ticks float64) {
+	if count == 0 {
+		return
+	}
+	for i := range s.rtpTrack.bindings {
+		state := s.rtpTrack.bindings[i].state
+		state.sequenceNumber += count
+		state.advance(ticks * float64(count))
+	}
+}
+
+// WriteSample packetizes the sample once for all bindings.
+// Metadata must match the payloader or be nil.
 func (s *TrackLocalStaticSample) WriteSample(sample media.Sample) error {
-	s.rtpTrack.mu.RLock()
-	packetizer := s.packetizer
-	clockRate := s.clockRate
-	sequencer := s.sequencer
-	s.rtpTrack.mu.RUnlock()
-	if packetizer == nil {
+	s.rtpTrack.mu.Lock()
+	defer s.rtpTrack.mu.Unlock()
+
+	bindings := s.rtpTrack.bindings
+	if len(bindings) == 0 {
 		return nil
 	}
 
-	s.mu.Lock()
-	remainder := s.remainder
-
-	// skip packets by the number of previously dropped packets
-	for i := uint16(0); i < sample.PrevDroppedPackets; i++ {
-		sequencer.NextSequenceNumber()
-	}
-
-	tickF := sample.Duration.Seconds() * clockRate
-
-	if sample.PrevDroppedPackets > 0 {
-		dropTotal := tickF*float64(sample.PrevDroppedPackets) + remainder
-		dropTicks := uint32(dropTotal)
-		remainder = dropTotal - float64(dropTicks)
-		packetizer.SkipSamples(dropTicks)
-	}
-
-	curTotal := tickF + remainder
-	curTicks := uint32(curTotal)
-	remainder = curTotal - float64(curTicks)
-
-	s.remainder = remainder
-	packets := packetizer.Packetize(sample.Data, curTicks)
-	s.mu.Unlock()
-
-	writeErrs := []error{}
-	for _, p := range packets {
-		if err := s.rtpTrack.WriteRTP(p); err != nil {
-			writeErrs = append(writeErrs, err)
+	var writeErrs []error
+	ticks := sample.Duration.Seconds() * s.clockRate
+	emitted := false
+	err := s.packetize(sample, func(fragment rtpv3.PayloadFragment) {
+		if !emitted {
+			s.skipDropped(sample.PrevDroppedPackets, ticks)
+			emitted = true
 		}
+		// FlexFEC retains the payload beyond this callback.
+		fragment.Payload = bytes.Clone(fragment.Payload)
+		for i := range bindings {
+			if err := bindings[i].writeFragment(fragment, 0); err != nil {
+				writeErrs = append(writeErrs, err)
+			}
+		}
+	})
+	if err != nil {
+		if !emitted {
+			return err
+		}
+		writeErrs = append(writeErrs, err)
+	} else if !emitted {
+		s.skipDropped(sample.PrevDroppedPackets, ticks)
+	}
+	for i := range bindings {
+		bindings[i].state.advance(ticks)
 	}
 
 	return errors.Join(writeErrs...)
 }
 
-// GeneratePadding writes padding-only samples to the TrackLocalStaticSample
-// If one PeerConnection fails the packets will still be sent to
-// all PeerConnections. The error message will contain the ID of the failed
-// PeerConnections so you can remove them.
+// GeneratePadding sends padding packets without advancing the sample clock.
 func (s *TrackLocalStaticSample) GeneratePadding(samples uint32) error {
-	s.rtpTrack.mu.RLock()
-	p := s.packetizer
-	s.rtpTrack.mu.RUnlock()
+	s.rtpTrack.mu.Lock()
+	defer s.rtpTrack.mu.Unlock()
 
-	if p == nil {
-		return nil
-	}
-
-	packets := p.GeneratePadding(samples)
-
-	writeErrs := []error{}
-	for _, p := range packets {
-		if err := s.rtpTrack.WriteRTP(p); err != nil {
-			writeErrs = append(writeErrs, err)
+	var writeErrs []error
+	for i := range s.rtpTrack.bindings {
+		for range samples {
+			if err := s.rtpTrack.bindings[i].writeFragment(rtpv3.PayloadFragment{}, math.MaxUint8); err != nil {
+				writeErrs = append(writeErrs, err)
+			}
 		}
 	}
 
