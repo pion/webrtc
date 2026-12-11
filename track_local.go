@@ -48,7 +48,15 @@ type TrackLocalContext interface {
 	RTCPReader() interceptor.RTCPReader
 }
 
+// sampleSendState belongs to one sender encoding.
+type sampleSendState struct {
+	sequenceNumber uint16
+	timestamp      uint32
+	remainder      float64
+}
+
 type baseTrackLocalContext struct {
+	sampleState            sampleSendState
 	id                     string
 	params                 RTPParameters
 	ssrc, ssrcRTX, ssrcFEC SSRC
