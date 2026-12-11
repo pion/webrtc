@@ -10,6 +10,7 @@ import (
 
 	"github.com/pion/ice/v5"
 	"github.com/pion/logging"
+	"github.com/pion/stun/v5"
 )
 
 // ICETCPMux multiplexes ICE connections over a shared TCP listener.
@@ -25,6 +26,15 @@ type ICEUDPMux interface {
 	GetConn(ufrag string, addr net.Addr) (net.PacketConn, error)
 	RemoveConnByUfrag(ufrag string)
 	GetListenAddresses() []net.Addr
+}
+
+// ICEUniversalUDPMux multiplexes ICE connections and the STUN/TURN traffic used
+// to gather server reflexive and relay candidates over shared UDP sockets.
+type ICEUniversalUDPMux interface {
+	ICEUDPMux
+	GetXORMappedAddr(stunAddr net.Addr, deadline time.Duration) (*stun.XORMappedAddress, error)
+	GetRelayedAddr(turnAddr net.Addr, deadline time.Duration) (*net.Addr, error)
+	GetConnForURL(ufrag string, url string, addr net.Addr) (net.PacketConn, error)
 }
 
 // NewICETCPMux creates a new instance of ice.TCPMuxDefault. It enables use of
@@ -47,7 +57,7 @@ func NewICEUDPMux(logger logging.LeveledLogger, udpConn net.PacketConn) (ICEUDPM
 	})
 }
 
-// NewICEUniversalUDPMux creates a new instance of ice.UniversalUDPMux. It allows many PeerConnections
+// NewICEUniversalUDPMux creates a new instance of ice.UniversalUDPMuxDefault. It allows many PeerConnections
 // with host and server reflexive candidates to be served by a single UDP port. Pass the
 // returned mux to both SettingEngine.SetICEUDPMux and SettingEngine.SetICEUDPMuxSrflx to also
 // multiplex the STUN traffic used for server reflexive candidate gathering.
@@ -58,7 +68,7 @@ func NewICEUniversalUDPMux(
 	logger logging.LeveledLogger,
 	udpConn net.PacketConn,
 	xorMappedAddrCacheTTL time.Duration,
-) (ice.UniversalUDPMux, error) {
+) (ICEUniversalUDPMux, error) {
 	return ice.NewUniversalUDPMuxDefault(ice.UniversalUDPMuxParams{
 		Logger:                logger,
 		UDPConn:               udpConn,

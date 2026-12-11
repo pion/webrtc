@@ -2688,7 +2688,7 @@ func TestNoDuplicatedAttributesInMediaDescriptions(t *testing.T) { //nolint:cycl
 
 func TestSctpSnap(t *testing.T) {
 	s := SettingEngine{}
-	s.EnableSctpSnap(true)
+	s.EnableSCTPSnap(true)
 	api := NewAPI(WithSettingEngine(s))
 
 	offer, err := api.NewPeerConnection(Configuration{})
@@ -2711,7 +2711,7 @@ func TestSctpSnap_RenegotiationAddsSctpInit(t *testing.T) {
 	defer report()
 
 	s := SettingEngine{}
-	s.EnableSctpSnap(true)
+	s.EnableSCTPSnap(true)
 	api := NewAPI(WithSettingEngine(s))
 
 	offerPC, err := api.NewPeerConnection(Configuration{})

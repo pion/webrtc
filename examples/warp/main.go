@@ -46,7 +46,7 @@ func setupOfferHandler(pc **webrtc.PeerConnection) {
 
 		// Enable SNAP.
 		s := webrtc.SettingEngine{}
-		s.EnableSctpSnap(true)
+		s.EnableSCTPSnap(true)
 		api := webrtc.NewAPI(webrtc.WithSettingEngine(s))
 
 		var err error

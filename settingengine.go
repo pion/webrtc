@@ -88,7 +88,6 @@ type SettingEngine struct {
 	}
 	sctp struct {
 		maxReceiveBufferSize uint32
-		enableZeroChecksum   bool
 		rtoMax               time.Duration
 		maxMessageSize       uint32
 		minCwnd              uint32
@@ -106,13 +105,11 @@ type SettingEngine struct {
 	LoggerFactory                             logging.LoggerFactory
 	iceTCPMux                                 ice.TCPMux
 	iceUDPMux                                 ice.UDPMux
-	iceUDPMuxSrflx                            ice.UniversalUDPMux
+	iceUDPMuxSrflx                            ICEUniversalUDPMux
 	iceProxyDialer                            proxy.Dialer
 	iceDisableActiveTCP                       bool
 	iceUseCandidateCheckPriority              bool
 	iceBindingRequestHandler                  func(m *stun.Message, local, remote ice.Candidate, pair *ice.CandidatePair) bool //nolint:lll
-	disableMediaEngineCopy                    bool
-	disableMediaEngineMultipleCodecs          bool
 	srtpProtectionProfiles                    []dtls.SRTPProtectionProfile
 	receiveMTU                                uint
 	iceMaxBindingRequests                     *uint16
@@ -372,21 +369,21 @@ func (e *SettingEngine) SetICEAddressRewriteRules(rules ...ICEAddressRewriteRule
 	return nil
 }
 
-// SetIncludeLoopbackCandidate enable pion to gather loopback candidates, it is useful
-// for some VM have public IP mapped to loopback interface.
+// SetIncludeLoopbackCandidate enables gathering loopback candidates. This is useful
+// for VMs that have their public IP mapped to the loopback interface.
 func (e *SettingEngine) SetIncludeLoopbackCandidate(include bool) {
 	e.candidates.IncludeLoopbackCandidate = include
 }
 
-// SetAnsweringDTLSRole sets the DTLS role that is selected when offering
-// The DTLS role controls if the WebRTC Client as a client or server. This
+// SetAnsweringDTLSRole sets the DTLS role that is selected when answering.
+// The DTLS role controls if the WebRTC Client acts as a client or server. This
 // may be useful when interacting with non-compliant clients or debugging issues.
 //
-// DTLSRoleActive:
+// DTLSRoleClient:
 //
-//	Act as DTLS Client, send the ClientHello and starts the handshake
+//	Act as DTLS Client, send the ClientHello and start the handshake
 //
-// DTLSRolePassive:
+// DTLSRoleServer:
 //
 //	Act as DTLS Server, wait for ClientHello
 //
@@ -422,7 +419,7 @@ func (e *SettingEngine) SetMulticastDNSHostName(hostName string) {
 	e.candidates.MulticastDNSHostName = hostName
 }
 
-// SetICECredentials sets a staic uFrag/uPwd to be used by pion/ice
+// SetICECredentials sets a static uFrag/uPwd to be used by pion/ice
 //
 // This is useful if you want to do signalless WebRTC session,
 // or having a reproducible environment with static credentials.
@@ -464,7 +461,7 @@ func (e *SettingEngine) DisableSRTCPReplayProtection(isDisabled bool) {
 }
 
 // SetSDPMediaLevelFingerprints configures the logic for DTLS Fingerprint insertion
-// If true, fingerprints will be inserted in the sdp at the fingerprint
+// If true, fingerprints will be inserted in the sdp at the media
 // level, instead of the session level. This helps with compatibility with
 // some webrtc implementations.
 func (e *SettingEngine) SetSDPMediaLevelFingerprints(sdpMediaLevelFingerprints bool) {
@@ -489,7 +486,7 @@ func (e *SettingEngine) SetICEUDPMux(udpMux ICEUDPMux) {
 // to gather server reflexive candidates, to share the same port as host
 // candidates instead of allocating an additional port per PeerConnection.
 // The mux should be started prior to creating PeerConnections.
-func (e *SettingEngine) SetICEUDPMuxSrflx(udpMuxSrflx ice.UniversalUDPMux) {
+func (e *SettingEngine) SetICEUDPMuxSrflx(udpMuxSrflx ICEUniversalUDPMux) {
 	e.iceUDPMuxSrflx = udpMuxSrflx
 }
 
@@ -513,23 +510,6 @@ func (e *SettingEngine) SetICEUseCandidateCheckPriority(enabled bool) {
 // DisableActiveTCP disables using active TCP for ICE. Active TCP is enabled by default.
 func (e *SettingEngine) DisableActiveTCP(isDisabled bool) {
 	e.iceDisableActiveTCP = isDisabled
-}
-
-// DisableMediaEngineCopy stops the MediaEngine from being copied. This allows a user to modify
-// the MediaEngine after the PeerConnection has been constructed. This is useful if you wish to
-// modify codecs after signaling. Make sure not to share MediaEngines between PeerConnections.
-func (e *SettingEngine) DisableMediaEngineCopy(isDisabled bool) {
-	e.disableMediaEngineCopy = isDisabled
-}
-
-// DisableMediaEngineMultipleCodecs disables the MediaEngine negotiating different codecs.
-// With the default value multiple media sections in the SDP can each negotiate different
-// codecs. This is the new default behvior, because it makes Pion more spec compliant.
-// The value of this setting will get copied to every copy of the MediaEngine generated
-// for new PeerConnections (assuming DisableMediaEngineCopy is set to false).
-// Note: this setting is targeted to be removed in release 4.2.0 (or later).
-func (e *SettingEngine) DisableMediaEngineMultipleCodecs(isDisabled bool) {
-	e.disableMediaEngineMultipleCodecs = isDisabled
 }
 
 // SetReceiveMTU sets the size of read buffer that copies incoming packets. This is optional.
@@ -621,15 +601,8 @@ func (e *SettingEngine) SetSCTPMaxReceiveBufferSize(maxReceiveBufferSize uint32)
 	e.sctp.maxReceiveBufferSize = maxReceiveBufferSize
 }
 
-// EnableSCTPZeroChecksum controls the zero checksum feature in SCTP.
-// This removes the need to checksum every incoming/outgoing packet and will reduce
-// latency and CPU usage. This feature is not backwards compatible so is disabled by default.
-func (e *SettingEngine) EnableSCTPZeroChecksum(isEnabled bool) {
-	e.sctp.enableZeroChecksum = isEnabled
-}
-
-// EnableSctpSnap enables the use of the SCTP SNAP connect optimization.
-func (e *SettingEngine) EnableSctpSnap(isEnabled bool) {
+// EnableSCTPSnap enables the use of the SCTP SNAP connect optimization.
+func (e *SettingEngine) EnableSCTPSnap(isEnabled bool) {
 	e.sctp.enableSnap = isEnabled
 }
 
@@ -646,9 +619,9 @@ func (e *SettingEngine) SetDTLSCipherSuites(cipherSuites ...dtlsCipherSuite.ID) 
 	e.dtls.cipherSuites = cipherSuites
 }
 
-// SetDTLSCustomerCipherSuites allows the user to specify a list of custom DTLS CipherSuites.
+// SetDTLSCustomCipherSuites allows the user to specify a list of custom DTLS CipherSuites.
 // It allows to use custom/private DTLS CipherSuites in addition to the ones implemented by pion/dtls.
-func (e *SettingEngine) SetDTLSCustomerCipherSuites(customCipherSuites func() []dtlsCipherSuite.Suite) {
+func (e *SettingEngine) SetDTLSCustomCipherSuites(customCipherSuites func() []dtlsCipherSuite.Suite) {
 	e.dtls.customCipherSuites = customCipherSuites
 }
 
@@ -706,8 +679,8 @@ func (e *SettingEngine) SetSCTPCwndCAStep(cwndCAStep uint32) {
 // SetICEBindingRequestHandler sets a callback that is fired on a STUN BindingRequest
 // This allows users to do things like
 // - Log incoming Binding Requests for debugging
-// - Implement draft-thatcher-ice-renomination
-// - Implement custom CandidatePair switching logic.
+// - Implement custom CandidatePair switching logic
+// For renomination use SetICERenomination.
 func (e *SettingEngine) SetICEBindingRequestHandler(
 	bindingRequestHandler func(m *stun.Message, local, remote ice.Candidate, pair *ice.CandidatePair) bool,
 ) {

@@ -226,13 +226,6 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 			wantExtra: 1,
 		},
 		{
-			name: "EnableZeroChecksum",
-			configure: func(se *SettingEngine) {
-				se.sctp.enableZeroChecksum = true
-			},
-			wantExtra: 1,
-		},
-		{
 			name: "BlockWrite",
 			configure: func(se *SettingEngine) {
 				se.dataChannelBlockWrite = true
@@ -271,14 +264,13 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 			name: "AllOptional",
 			configure: func(se *SettingEngine) {
 				se.sctp.maxReceiveBufferSize = 1024
-				se.sctp.enableZeroChecksum = true
 				se.dataChannelBlockWrite = true
 				se.sctp.rtoMax = time.Second
 				se.sctp.minCwnd = 11
 				se.sctp.fastRtxWnd = 22
 				se.sctp.cwndCAStep = 33
 			},
-			wantExtra: 7,
+			wantExtra: 6,
 		},
 	}
 
