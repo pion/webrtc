@@ -304,7 +304,7 @@ func TestPeerConnection_DTLSVersion(t *testing.T) {
 				require.NoError(t, marshalErr)
 				var fields map[string]json.RawMessage
 				require.NoError(t, json.Unmarshal(encoded, &fields))
-				for _, name := range []string{"tlsVersion", "dtlsCipher", "srtpCipher"} {
+				for _, name := range []string{"tlsVersion", "tlsGroup", "dtlsCipher", "srtpCipher"} {
 					assert.NotContains(t, fields, name)
 				}
 			}
@@ -318,6 +318,8 @@ func TestPeerConnection_DTLSVersion(t *testing.T) {
 				require.Equal(t, tc.want, state.NegotiatedVersion())
 				stats := getTransportStats(t, peer.GetStats(), peer.dtlsTransport)
 				assert.Equal(t, fmt.Sprintf("%04X", tc.want), stats.TLSVersion)
+				assert.NotZero(t, stats.TLSGroup)
+				assert.Equal(t, uint16(state.NegotiatedGroup()), stats.TLSGroup)
 				assert.Equal(t, peer.iceTransport.Role(), stats.ICERole)
 				assert.Equal(t, peer.iceTransport.State(), stats.ICEState)
 				assert.Equal(t, DTLSTransportStateConnected, stats.DTLSState)
@@ -338,6 +340,7 @@ func TestPeerConnection_DTLSVersion(t *testing.T) {
 				assert.Equal(t, DTLSTransportStateClosed, closedStats.DTLSState)
 				assert.Equal(t, ICETransportStateClosed, closedStats.ICEState)
 				assert.Equal(t, stats.TLSVersion, closedStats.TLSVersion)
+				assert.Equal(t, stats.TLSGroup, closedStats.TLSGroup)
 				assert.Equal(t, stats.DTLSCipher, closedStats.DTLSCipher)
 				assert.Equal(t, stats.SRTPCipher, closedStats.SRTPCipher)
 			}

@@ -1208,6 +1208,10 @@ type TransportStats struct {
 	// It is omitted from JSON until DTLS negotiation completes.
 	TLSVersion string `json:"tlsVersion,omitempty"`
 
+	// TLSGroup is the IANA TLS Supported Groups value of the key exchange group.
+	// It is omitted from JSON until DTLS negotiation completes or if no group was used.
+	TLSGroup uint16 `json:"tlsGroup,omitempty"`
+
 	// DTLSCipher is the descriptive name of the cipher suite used for the DTLS transport,
 	// as defined in the "Description" column of the IANA cipher suite registry.
 	DTLSCipher string `json:"dtlsCipher,omitempty"`
