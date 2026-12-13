@@ -808,7 +808,7 @@ func dataChannelInitToValue(options *DataChannelInit) js.Value {
 	}
 
 	maxPacketLifeTime := uint16PointerToValue(options.MaxPacketLifeTime)
-	return js.ValueOf(map[string]any{
+	value := js.ValueOf(map[string]any{
 		"ordered":           boolPointerToValue(options.Ordered),
 		"maxPacketLifeTime": maxPacketLifeTime,
 		// See https://bugs.chromium.org/p/chromium/issues/detail?id=696681
@@ -819,10 +819,32 @@ func dataChannelInitToValue(options *DataChannelInit) js.Value {
 		"negotiated":        boolPointerToValue(options.Negotiated),
 		"id":                uint16PointerToValue(options.ID),
 	})
+	if options.Priority != nil && *options.Priority != PriorityTypeUnknown {
+		value.Set("priority", options.Priority.String())
+	}
+
+	return value
 }
 
 func rtpTransceiverInitInitToValue(init RTPTransceiverInit) js.Value {
-	return js.ValueOf(map[string]any{
-		"direction": init.Direction.String(),
-	})
+	value := js.ValueOf(map[string]any{"direction": init.Direction.String()})
+	if len(init.SendEncodings) > 0 {
+		encodings := make([]any, len(init.SendEncodings))
+		for i, encoding := range init.SendEncodings {
+			params := map[string]any{}
+			if encoding.RID != "" {
+				params["rid"] = encoding.RID
+			}
+			if encoding.Priority != PriorityTypeUnknown {
+				params["priority"] = encoding.Priority.String()
+			}
+			if encoding.NetworkPriority != PriorityTypeUnknown {
+				params["networkPriority"] = encoding.NetworkPriority.String()
+			}
+			encodings[i] = params
+		}
+		value.Set("sendEncodings", encodings)
+	}
+
+	return value
 }

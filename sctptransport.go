@@ -165,6 +165,13 @@ func (r *SCTPTransport) StartContext(ctx context.Context, capabilities SCTPCapab
 	if dtlsTransport == nil || dtlsTransport.conn == nil {
 		return errSCTPTransportDTLS
 	}
+	// RFC 8837 Section 5 requires a single marking for the entire association.
+	// Select it before the first SCTP packet and keep it for the association's lifetime.
+	if r.api.priorities != nil {
+		r.lock.RLock()
+		r.api.priorities.setDataChannels(r.dataChannels)
+		r.lock.RUnlock()
+	}
 	opts := r.sctpClientOptions(dtlsTransport.conn, maxMessageSize)
 	if len(r.localSctpInit) > 0 && len(remoteSctpInit) > 0 {
 		opts = append(
@@ -382,6 +389,7 @@ func (r *SCTPTransport) acceptDataChannels(assoc *sctp.Association) {
 			ID:                &sid,
 			Label:             dc.Config.Label,
 			Protocol:          dc.Config.Protocol,
+			Priority:          priorityFromDCEP(dc.Config.Priority),
 			Negotiated:        dc.Config.Negotiated,
 			Ordered:           ordered,
 			MaxPacketLifeTime: maxPacketLifeTime,

@@ -28,6 +28,7 @@ type DataChannel struct {
 	statsID                    string
 	label                      string
 	ordered                    bool
+	priority                   PriorityType
 	maxPacketLifeTime          *uint16
 	maxRetransmits             *uint16
 	protocol                   string
@@ -94,6 +95,10 @@ func (api *API) newDataChannel(
 		return nil, &rtcerr.TypeError{Err: ErrStringSizeLimit}
 	}
 
+	if params.Priority < PriorityTypeUnknown || params.Priority > PriorityTypeHigh {
+		return nil, &rtcerr.TypeError{Err: ErrUnknownType}
+	}
+
 	dataChannel := &DataChannel{
 		sctpTransport:     sctpTransport,
 		statsID:           "DataChannel-" + rand.Text(),
@@ -102,6 +107,7 @@ func (api *API) newDataChannel(
 		negotiated:        params.Negotiated,
 		id:                params.ID,
 		ordered:           params.Ordered,
+		priority:          params.Priority.orDefault(PriorityTypeLow),
 		maxPacketLifeTime: params.MaxPacketLifeTime,
 		maxRetransmits:    params.MaxRetransmits,
 		api:               api,
@@ -111,6 +117,30 @@ func (api *API) newDataChannel(
 	dataChannel.setReadyState(DataChannelStateConnecting)
 
 	return dataChannel, nil
+}
+
+// Priority returns the priority assigned when the channel was created.
+func (d *DataChannel) Priority() PriorityType {
+	return d.priority
+}
+
+// RFC 8831, Section 6.4 assigns weights that double at each level.
+func (p PriorityType) dcep() uint16 {
+	return datachannel.ChannelPriorityBelowNormal << (p - PriorityTypeVeryLow)
+}
+
+// https://www.w3.org/TR/webrtc-priority/#rtcdatachannel-processing-steps
+func priorityFromDCEP(weight uint16) PriorityType {
+	switch {
+	case weight <= datachannel.ChannelPriorityBelowNormal:
+		return PriorityTypeVeryLow
+	case weight <= datachannel.ChannelPriorityNormal:
+		return PriorityTypeLow
+	case weight <= datachannel.ChannelPriorityHigh:
+		return PriorityTypeMedium
+	default:
+		return PriorityTypeHigh
+	}
 }
 
 // open opens the datachannel over the sctp transport.
@@ -155,7 +185,7 @@ func (d *DataChannel) open(sctpTransport *SCTPTransport) error { //nolint:cyclop
 
 	cfg := &datachannel.Config{
 		ChannelType:          channelType,
-		Priority:             datachannel.ChannelPriorityNormal,
+		Priority:             d.priority.dcep(),
 		ReliabilityParameter: reliabilityParameter,
 		Label:                d.label,
 		Protocol:             d.protocol,

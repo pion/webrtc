@@ -44,6 +44,16 @@ type DataChannel struct {
 	api *API
 }
 
+// Priority returns the channel priority, defaulting to low on older browsers.
+func (d *DataChannel) Priority() PriorityType {
+	var priority PriorityType
+	if err := priority.UnmarshalText([]byte(d.underlying.Get("priority").String())); err != nil {
+		return PriorityTypeLow
+	}
+
+	return priority
+}
+
 // JSValue returns the underlying RTCDataChannel
 func (d *DataChannel) JSValue() js.Value {
 	return d.underlying

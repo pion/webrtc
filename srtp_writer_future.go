@@ -123,6 +123,12 @@ func (s *srtpWriterFuture) SetReadDeadline(t time.Time) error {
 
 func (s *srtpWriterFuture) WriteRTP(header *rtp.Header, payload []byte) (int, error) {
 	if value := s.rtpWriteStream.Load(); value != nil {
+		scheduler := &s.rtpSender.transport.rtpScheduler
+		if scheduler.enabled.Load() {
+			scheduler.acquire(s.rtpSender, len(payload))
+			defer scheduler.release()
+		}
+
 		return value.WriteRTP(header, payload)
 	}
 

@@ -33,4 +33,9 @@ type DataChannelInit struct {
 
 	// ID overrides the default selection of ID for this channel.
 	ID *uint16
+
+	// Priority specifies this channel's priority. The default is PriorityTypeLow.
+	// Native Go uses the highest priority at SCTP startup for the association.
+	// See [RTPEncodingParameters.NetworkPriority] for DSCP availability.
+	Priority *PriorityType
 }

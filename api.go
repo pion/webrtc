@@ -21,6 +21,7 @@ type API struct {
 	interceptorRegistry *interceptor.Registry
 
 	interceptor interceptor.Interceptor // Generated per PeerConnection
+	priorities  *packetPriority         // Scoped to this PeerConnection's ICE sockets
 }
 
 // NewAPI Creates a new API object for keeping semi-global settings to WebRTC objects

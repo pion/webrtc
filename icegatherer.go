@@ -173,6 +173,16 @@ func (g *ICEGatherer) createAgent() error {
 		return err
 	}
 
+	// Only opt in before gathering, and leave application-provided networks and muxes alone.
+	if p := g.api.priorities; p != nil && p.enabled.Load() &&
+		g.api.settingEngine.net == nil && g.api.settingEngine.iceUDPMux == nil {
+		network, netErr := p.network()
+		if netErr != nil {
+			return netErr
+		}
+		options = append(options, ice.WithNet(network))
+	}
+
 	agent, err := ice.NewAgentWithOptions(options...)
 	if err != nil {
 		return err
