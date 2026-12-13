@@ -58,16 +58,15 @@ type statSample struct {
 
 func getStatsSamples() []statSample { //nolint:cyclop
 	codecStats := CodecStats{
-		Timestamp:      1688978831527.718,
-		Type:           StatsTypeCodec,
-		ID:             "COT01_111_minptime=10;useinbandfec=1",
-		PayloadType:    111,
-		TransportID:    "T01",
-		MimeType:       "audio/opus",
-		ClockRate:      48000,
-		Channels:       2,
-		SDPFmtpLine:    "minptime=10;useinbandfec=1",
-		Implementation: "libvpx",
+		Timestamp:   1688978831527.718,
+		Type:        StatsTypeCodec,
+		ID:          "COT01_111_minptime=10;useinbandfec=1",
+		PayloadType: 111,
+		TransportID: "T01",
+		MimeType:    "audio/opus",
+		ClockRate:   48000,
+		Channels:    2,
+		SDPFmtpLine: "minptime=10;useinbandfec=1",
 	}
 	codecStatsJSON := `
 {
@@ -79,8 +78,7 @@ func getStatsSamples() []statSample { //nolint:cyclop
 	"mimeType": "audio/opus",
 	"clockRate": 48000,
 	"channels": 2,
-	"sdpFmtpLine": "minptime=10;useinbandfec=1",
-	"implementation": "libvpx"
+	"sdpFmtpLine": "minptime=10;useinbandfec=1"
 }
 `
 	inboundRTPStreamStats := InboundRTPStreamStats{
