@@ -239,10 +239,6 @@ type CodecStats struct {
 	// SDPFmtpLine is the a=fmtp line in the SDP corresponding to the codec,
 	// i.e., after the colon following the PT.
 	SDPFmtpLine string `json:"sdpFmtpLine"`
-
-	// Implementation identifies the implementation used. This is useful for diagnosing
-	// interoperability issues.
-	Implementation string `json:"implementation"`
 }
 
 func (s CodecStats) statsMarker() {}
