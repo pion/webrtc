@@ -2512,6 +2512,101 @@ func TestPeerConnectionCanTrickleICECandidatesGo(t *testing.T) {
 	assert.Equal(t, ICETrickleCapabilityUnsupported, noTrickleAnswerPC.CanTrickleICECandidates())
 }
 
+func TestCreateAnswerUnsupportedMedia(t *testing.T) {
+	const session = `v=0
+o=- 4005720404 1 IN IP4 0.0.0.0
+s=-
+t=0 0
+a=ice-ufrag:fbGh
+a=ice-pwd:8DHbVLH4YSP4dyQAW8byOt
+a=fingerprint:sha-256 8A:D9:BC:73:45:0F:F9:A4:D3:C5:67:D9:70:CD:85:B9:A8:B9:44:E7:4A:C6:84:B2:95:E1:E8:CE:4E:CB:D3:15
+a=group:BUNDLE `
+	const text = `m=text 9 UDP/TLS/RTP/SAVPF 98
+c=IN IP4 0.0.0.0
+a=mid:1
+a=setup:actpass
+a=rtpmap:98 t140/1000
+`
+	const audio = `m=audio 9 UDP/TLS/RTP/SAVPF 111
+c=IN IP4 0.0.0.0
+a=setup:actpass
+a=rtcp-mux
+a=rtpmap:111 opus/48000/2
+`
+	newPC := func(t *testing.T) *PeerConnection {
+		t.Helper()
+		pc, err := NewPeerConnection(Configuration{})
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, pc.Close()) })
+
+		return pc
+	}
+	answer := func(t *testing.T, pc *PeerConnection, offer string) *sdp.SessionDescription {
+		t.Helper()
+		require.NoError(t, pc.SetRemoteDescription(SessionDescription{Type: SDPTypeOffer, SDP: session + offer}))
+		desc, err := pc.CreateAnswer(nil)
+		require.NoError(t, err)
+		require.NoError(t, pc.SetLocalDescription(desc))
+		parsed, err := desc.Unmarshal()
+		require.NoError(t, err)
+
+		return parsed
+	}
+
+	t.Run("text only", func(t *testing.T) {
+		pc := newPC(t)
+		result := answer(t, pc, "1\n"+text)
+		require.Len(t, result.MediaDescriptions, 1)
+		rejected := result.MediaDescriptions[0]
+		require.Equal(t, "text 0 UDP/TLS/RTP/SAVPF 98", rejected.MediaName.String())
+		require.Equal(t, "1", getMidValue(rejected))
+		require.Equal(t, RTPTransceiverDirectionInactive, getPeerDirection(rejected, result))
+		require.Empty(t, bundleGroupMids(result))
+		require.Empty(t, pc.GetTransceivers())
+		require.Equal(t, DTLSRoleClient, dtlsRoleFromSDP(result))
+		local, err := pc.SCTP().Transport().ICETransport().GetLocalParameters()
+		require.NoError(t, err)
+		ice, err := extractICEDetails(result, nil)
+		require.NoError(t, err)
+		require.Equal(t, local.UsernameFragment, ice.Ufrag)
+		require.Equal(t, local.Password, ice.Password)
+	})
+
+	t.Run("text before audio", func(t *testing.T) {
+		pc := newPC(t)
+		result := answer(t, pc, "1 2\n"+text+audio+"a=mid:2\n")
+		require.Len(t, result.MediaDescriptions, 2)
+		require.Equal(t, "text 0 UDP/TLS/RTP/SAVPF 98", result.MediaDescriptions[0].MediaName.String())
+		require.Equal(t, "audio", result.MediaDescriptions[1].MediaName.Media)
+		require.NotZero(t, result.MediaDescriptions[1].MediaName.Port.Value)
+		require.Equal(t, []string{"2"}, bundleGroupMids(result))
+		require.Len(t, pc.GetTransceivers(), 1)
+		require.Equal(t, RTPTransceiverDirectionRecvonly, pc.GetTransceivers()[0].getCurrentDirection())
+	})
+
+	t.Run("text replaces audio", func(t *testing.T) {
+		pc := newPC(t)
+		const audioOffer = "1\n" + audio + "a=mid:1\n"
+		activeOffer := strings.Replace(audioOffer, "setup:actpass", "setup:active", 1)
+		require.Equal(t, DTLSRoleServer, dtlsRoleFromSDP(answer(t, pc, activeOffer)))
+		result := answer(t, pc, "1\n"+text)
+		require.Len(t, result.MediaDescriptions, 1)
+		require.Equal(t, "text 0 UDP/TLS/RTP/SAVPF 98", result.MediaDescriptions[0].MediaName.String())
+
+		_, err := pc.CreateDataChannel("test", nil)
+		require.NoError(t, err)
+		reoffer, err := pc.CreateOffer(nil)
+		require.NoError(t, err)
+		sections := reoffer.parsed.MediaDescriptions
+		require.Len(t, sections, 2)
+		require.Equal(t, result.MediaDescriptions[0].MediaName, sections[0].MediaName)
+		require.Equal(t, "1", getMidValue(sections[0]))
+		require.Equal(t, "application", sections[1].MediaName.Media)
+		require.NotEqual(t, "1", getMidValue(sections[1]))
+		require.Equal(t, DTLSRoleServer, dtlsRoleFromSDP(answer(t, pc, audioOffer)))
+	})
+}
+
 func TestCreateAnswerActiveOfferPassiveAnswer(t *testing.T) {
 	pc, err := NewPeerConnection(Configuration{})
 	assert.NoError(t, err)

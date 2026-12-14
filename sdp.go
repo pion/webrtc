@@ -767,6 +767,7 @@ type simulcastRid struct {
 }
 
 type mediaSection struct {
+	unsupported     *sdp.MediaDescription
 	remoteOffer     *sdp.MediaDescription
 	id              string
 	transceivers    []*RTPTransceiver
@@ -789,6 +790,7 @@ func isRejectedMediaSection(media *sdp.MediaDescription) bool {
 func rejectedMediaDescription(previous *sdp.MediaDescription) *sdp.MediaDescription {
 	media := sdp.NewJSEPMediaDescription(previous.MediaName.Media, nil)
 	media.MediaName = previous.MediaName
+	media.MediaName.Port = sdp.RangedPort{}
 	for _, attribute := range previous.Attributes {
 		switch attribute.Key {
 		case "rtpmap", "fmtp", "rtcp-fb":
@@ -845,6 +847,19 @@ func populateSDP(
 			return nil, errSDPMediaSectionMediaDataChanInvalid
 		} else if len(section.transceivers) > 1 {
 			return nil, errSDPMediaSectionMultipleTrackInvalid
+		}
+
+		if section.unsupported != nil {
+			// aiortc validates ICE credentials and the DTLS role even on port-zero sections.
+			media := rejectedMediaDescription(section.unsupported).
+				WithICECredentials(iceParams.UsernameFragment, iceParams.Password).
+				WithValueAttribute(sdp.AttrKeyConnectionSetup, connectionRole.String())
+			for _, fingerprint := range mediaDtlsFingerprints {
+				media.WithFingerprint(fingerprint.Algorithm, strings.ToUpper(fingerprint.Value))
+			}
+			descr.WithMedia(media)
+
+			continue
 		}
 
 		if previous := matchedMedia[section.id]; isRejectedMediaSection(previous) && (!isOffer || !section.data) {
