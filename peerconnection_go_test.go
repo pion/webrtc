@@ -2533,9 +2533,9 @@ a=setup:actpass
 a=rtcp-mux
 a=rtpmap:111 opus/48000/2
 `
-	newPC := func(t *testing.T) *PeerConnection {
+	newPC := func(t *testing.T, options ...func(*API)) *PeerConnection {
 		t.Helper()
-		pc, err := NewPeerConnection(Configuration{})
+		pc, err := NewAPI(options...).NewPeerConnection(Configuration{})
 		require.NoError(t, err)
 		t.Cleanup(func() { assert.NoError(t, pc.Close()) })
 
@@ -2570,6 +2570,24 @@ a=rtpmap:111 opus/48000/2
 		require.NoError(t, err)
 		require.Equal(t, local.UsernameFragment, ice.Ufrag)
 		require.Equal(t, local.Password, ice.Password)
+	})
+
+	t.Run("text with media-level fingerprint", func(t *testing.T) {
+		var settings SettingEngine
+		settings.SetSDPMediaLevelFingerprints(true)
+		pc := newPC(t, WithSettingEngine(settings))
+		result := answer(t, pc, "1\n"+text)
+		require.Len(t, result.MediaDescriptions, 1)
+		_, ok := result.Attribute("fingerprint")
+		require.False(t, ok)
+
+		local, err := pc.SCTP().Transport().GetLocalParameters()
+		require.NoError(t, err)
+		require.NotEmpty(t, local.Fingerprints)
+		fingerprint := local.Fingerprints[0]
+		got, ok := result.MediaDescriptions[0].Attribute("fingerprint")
+		require.True(t, ok)
+		require.Equal(t, fingerprint.Algorithm+" "+strings.ToUpper(fingerprint.Value), got)
 	})
 
 	t.Run("text before audio", func(t *testing.T) {
