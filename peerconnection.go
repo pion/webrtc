@@ -2055,6 +2055,7 @@ func (pc *PeerConnection) handleUndeclaredSSRC(
 	}
 
 	incoming := trackDetails{
+		mid:      getMidValue(mediaSection),
 		ssrcs:    []SSRC{ssrc},
 		kind:     RTPCodecTypeVideo,
 		streamID: streamID,
@@ -2062,6 +2063,13 @@ func (pc *PeerConnection) handleUndeclaredSSRC(
 	}
 	if mediaSection.MediaName.Media == RTPCodecTypeAudio.String() {
 		incoming.kind = RTPCodecTypeAudio
+	}
+
+	if runIfNewReceiver(incoming, pc.GetTransceivers(), func(incoming trackDetails, receiver *RTPReceiver) {
+		pc.configureReceiver(incoming, receiver)
+		pc.startReceiver(incoming, receiver)
+	}) {
+		return true, nil
 	}
 
 	t, err := pc.AddTransceiverFromKind(incoming.kind, RTPTransceiverInit{
