@@ -1326,15 +1326,33 @@ func (pc *PeerConnection) LocalDescription() *SessionDescription {
 
 //nolint:cyclop // Validate independent SDP constraints before changing signaling state.
 func (pc *PeerConnection) validateRemoteDescription(desc *SessionDescription) error {
-	mids := map[string]bool{}
+	mediaTypes := make(map[string]string, len(desc.parsed.MediaDescriptions))
 	for _, media := range desc.parsed.MediaDescriptions {
 		mid := getMidValue(media)
-		if mid != "" && mids[mid] {
+		if _, exists := mediaTypes[mid]; mid != "" && exists {
 			return fmt.Errorf("%w: %q", errPeerConnRemoteDescriptionDuplicateMid, mid)
 		}
-		mids[mid] = true
+		mediaTypes[mid] = media.MediaName.Media
 	}
 
+	if desc.Type == SDPTypeOffer {
+		pc.mu.RLock()
+		defer pc.mu.RUnlock()
+		for _, current := range []*SessionDescription{pc.currentLocalDescription, pc.currentRemoteDescription} {
+			if current == nil {
+				continue
+			}
+			for _, media := range current.parsed.MediaDescriptions {
+				mid := getMidValue(media)
+				if kind, exists := mediaTypes[mid]; mid != "" && exists && kind != media.MediaName.Media {
+					return &rtcerr.InvalidAccessError{Err: fmt.Errorf("%w: mid %q from %s to %s",
+						errPeerConnRemoteMediaTypeChanged, mid, media.MediaName.Media, kind)}
+				}
+			}
+		}
+
+		return nil
+	}
 	if desc.Type != SDPTypeAnswer && desc.Type != SDPTypePranswer {
 		return nil
 	}
