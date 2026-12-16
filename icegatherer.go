@@ -32,8 +32,10 @@ type ICEGatherer struct {
 	agent           *ice.Agent
 	localParameters ICEParameters
 
-	onLocalCandidateHandler atomic.Value // func(candidate *ICECandidate)
-	onStateChangeHandler    atomic.Value // func(state ICEGathererState)
+	onLocalCandidateHandler         atomic.Value // func(candidate *ICECandidate)
+	onStateChangeHandler            atomic.Value // func(state ICEGathererState)
+	internalOnLocalCandidateHandler atomic.Value // func(candidate *ICECandidate)
+	internalOnStateChangeHandler    atomic.Value // func(state ICEGathererState)
 
 	// Used for GatheringCompletePromise
 	onGatheringCompleteHandler atomic.Pointer[func()]
@@ -356,11 +358,6 @@ func (g *ICEGatherer) gather(restart bool) error { //nolint:cyclop
 
 	g.setState(ICEGathererStateGathering)
 	if err := agent.OnCandidate(func(candidate ice.Candidate) {
-		onLocalCandidateHandler := func(*ICECandidate) {}
-		if handler, ok := g.onLocalCandidateHandler.Load().(func(candidate *ICECandidate)); ok && handler != nil {
-			onLocalCandidateHandler = handler
-		}
-
 		sdpMid := ""
 
 		if mid, ok := g.sdpMid.Load().(string); ok {
@@ -385,7 +382,7 @@ func (g *ICEGatherer) gather(restart bool) error { //nolint:cyclop
 
 				return
 			}
-			onLocalCandidateHandler(&c)
+			g.onLocalCandidate(&c)
 		} else {
 			g.setState(ICEGathererStateComplete)
 			if handler := g.onGatheringCompleteHandler.Load(); handler != nil && *handler != nil {
@@ -402,7 +399,7 @@ func (g *ICEGatherer) gather(restart bool) error { //nolint:cyclop
 			}
 			g.candidatePoolLock.Unlock()
 
-			onLocalCandidateHandler(nil)
+			g.onLocalCandidate(nil)
 		}
 	}); err != nil {
 		return err
@@ -451,11 +448,6 @@ func (g *ICEGatherer) flushCandidates() {
 
 	g.candidatePoolLock.Unlock()
 
-	onLocalCandidateHandler := func(*ICECandidate) {}
-	if handler, ok := g.onLocalCandidateHandler.Load().(func(candidate *ICECandidate)); ok && handler != nil {
-		onLocalCandidateHandler = handler
-	}
-
 	sdpMid := ""
 	if mid, ok := g.sdpMid.Load().(string); ok {
 		sdpMid = mid
@@ -472,13 +464,13 @@ func (g *ICEGatherer) flushCandidates() {
 
 			continue
 		}
-		onLocalCandidateHandler(&c)
+		g.onLocalCandidate(&c)
 	}
 
 	// If this is true, gathering completed before flushing,
 	// so trigger nil to notify the user that all candidates have been gathered.
 	if currentState == ICEGathererStateComplete {
-		onLocalCandidateHandler(nil)
+		g.onLocalCandidate(nil)
 	}
 }
 
@@ -592,6 +584,15 @@ func (g *ICEGatherer) OnLocalCandidate(f func(*ICECandidate)) {
 	g.onLocalCandidateHandler.Store(f)
 }
 
+func (g *ICEGatherer) onLocalCandidate(candidate *ICECandidate) {
+	if handler, ok := g.onLocalCandidateHandler.Load().(func(candidate *ICECandidate)); ok && handler != nil {
+		handler(candidate)
+	}
+	if handler, ok := g.internalOnLocalCandidateHandler.Load().(func(candidate *ICECandidate)); ok && handler != nil {
+		handler(candidate)
+	}
+}
+
 // OnStateChange fires any time the ICEGatherer changes.
 func (g *ICEGatherer) OnStateChange(f func(ICEGathererState)) {
 	g.onStateChangeHandler.Store(f)
@@ -606,6 +607,9 @@ func (g *ICEGatherer) setState(s ICEGathererState) {
 	atomicStoreICEGathererState(&g.state, s)
 
 	if handler, ok := g.onStateChangeHandler.Load().(func(state ICEGathererState)); ok && handler != nil {
+		handler(s)
+	}
+	if handler, ok := g.internalOnStateChangeHandler.Load().(func(state ICEGathererState)); ok && handler != nil {
 		handler(s)
 	}
 }
