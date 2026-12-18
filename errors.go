@@ -213,6 +213,7 @@ var (
 		"cannot convert ice.CandidateType into webrtc.ICECandidateType, invalid type",
 	)
 	errICEAgentNotExist            = errors.New("ICEAgent does not exist")
+	errICECandidatePairNil         = errors.New("ICE candidate pair is nil")
 	errICECandiatesCoversionFailed = errors.New("unable to convert ICE candidates to ICECandidates")
 	errICERoleUnknown              = errors.New("unknown ICE Role")
 	errICEProtocolUnknown          = errors.New("unknown protocol")
