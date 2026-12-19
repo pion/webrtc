@@ -2291,7 +2291,7 @@ func (pc *PeerConnection) handleIncomingSSRC(rtpStream *srtp.ReadStreamSRTP, ssr
 	}
 
 	payloadType := PayloadType(b[1] & 0x7f)
-	params, err := pc.api.mediaEngine.getRTPParametersByPayloadType(payloadType)
+	params, payloadTypeFEC, err := pc.api.mediaEngine.getRTPParametersByPayloadTypeForStream(payloadType)
 	if err != nil {
 		return err
 	}
@@ -2332,25 +2332,30 @@ func (pc *PeerConnection) handleIncomingSSRC(rtpStream *srtp.ReadStreamSRTP, ssr
 		ssrc,
 		0, 0,
 		params.Codecs[0].PayloadType,
-		0, 0,
+		0,
+		payloadTypeFEC,
 		params.Codecs[0].RTPCodecCapability,
 		params.HeaderExtensions,
 	)
-	result, err := pc.dtlsTransport.streamsForSSRC(ssrc, streamInfo)
-	if err != nil {
-		return err
+	probeRED := payloadTypeFEC != 0
+	var result *streamsForSSRCResult
+	if !probeRED {
+		result, err = pc.dtlsTransport.streamsForSSRC(ssrc, streamInfo, nil)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Until a RTPReceiver takes ownership of the stream nothing else will unbind it
 	handedToReceiver := false
 	defer func() {
-		if !handedToReceiver {
+		if result != nil && !handedToReceiver {
 			pc.api.interceptor.UnbindRemoteStream(streamInfo)
 		}
 	}()
 
 	// try to read simulcast IDs from the packet we already have
-	mid, rid, rsid, _, err := handleUnknownRTPPacket(
+	mid, rid, rsid, paddingOnly, err := handleUnknownRTPPacket(
 		b[:i], uint8(midExtensionID), //nolint:gosec // G115
 		uint8(streamIDExtensionID),       //nolint:gosec // G115
 		uint8(repairStreamIDExtensionID), //nolint:gosec // G115
@@ -2362,18 +2367,32 @@ func (pc *PeerConnection) handleIncomingSSRC(rtpStream *srtp.ReadStreamSRTP, ssr
 	peekedPackets := []*peekedPacket(nil)
 
 	// if the first packet didn't contain simuilcast IDs, then probe more packets
-	for readCount := 0; (mid == "" || (rid == "" && rsid == "")) && readCount < simulcastProbeCount; {
-		i, attributes, readErr := result.rtpInterceptor.Read(b, nil)
+	readCount := 0
+	if probeRED && !paddingOnly {
+		readCount++
+	}
+	for (mid == "" || (rid == "" && rsid == "")) && readCount < simulcastProbeCount {
+		var attributes interceptor.Attributes
+		var readErr error
+		if probeRED {
+			// Peek buffers each wire packet inside SRTP. Bind RED only after its
+			// MID is known so every buffered packet sees the scoped decoder once.
+			i, readErr = rtpStream.Peek(b)
+			wakeSRTPReadersOnEOF(rtpStream, readErr)
+		} else {
+			i, attributes, readErr = result.rtpInterceptor.Read(b, nil)
+		}
 		if readErr != nil {
 			return readErr
 		}
 
-		peekedPackets = append(peekedPackets, &peekedPacket{
-			payload:    slices.Clone(b[:i]),
-			attributes: attributes,
-		})
+		if !probeRED {
+			peekedPackets = append(peekedPackets, &peekedPacket{
+				payload:    slices.Clone(b[:i]),
+				attributes: attributes,
+			})
+		}
 
-		var paddingOnly bool
 		mid, rid, rsid, paddingOnly, err = handleUnknownRTPPacket(
 			b[:i], uint8(midExtensionID), //nolint:gosec // G115
 			uint8(streamIDExtensionID),       //nolint:gosec // G115
@@ -2399,20 +2418,39 @@ func (pc *PeerConnection) handleIncomingSSRC(rtpStream *srtp.ReadStreamSRTP, ssr
 
 		receivedPayloadType := PayloadType(b[1] & rtpPayloadTypeBitmask)
 		payloads := receiver.remotePayloadTypes()
-		if !payloads.accepts(receivedPayloadType) {
+		if !payloads.accepts(payloadType) || !payloads.accepts(receivedPayloadType) {
 			return ErrCodecNotFound
+		}
+		var receiverParameters RTPParameters
+		if rsid == "" {
+			receiverPayloadType := receivedPayloadType
+			if probeRED {
+				receiverPayloadType = payloadType
+			}
+			var receiverREDPayloadType PayloadType
+			receiverParameters, receiverREDPayloadType, err = receiver.getRTPParametersForStream(receiverPayloadType, payloads)
+			if err != nil {
+				return err
+			}
+			codec := receiverParameters.Codecs[0]
+			if probeRED {
+				streamInfo = createStreamInfo(
+					"", ssrc, 0, 0, codec.PayloadType, 0, receiverREDPayloadType,
+					codec.RTPCodecCapability, receiverParameters.HeaderExtensions,
+				)
+			}
+		}
+		if probeRED {
+			result, err = pc.dtlsTransport.streamsForSSRC(ssrc, streamInfo, receiver)
+			if err != nil {
+				return err
+			}
 		}
 
 		// Repair RIDs can bind RTX omitted from the receiver's codec preferences.
 		if rsid != "" {
 			err = receiver.receiveForRtx(SSRC(0), rsid, streamInfo, result)
 		} else {
-			receiverParameters := receiver.getParameters(payloads)
-			codec := findCodecByPayload(receiverParameters.Codecs, receivedPayloadType)
-			if codec == nil {
-				return ErrCodecNotFound
-			}
-			receiverParameters.Codecs = []RTPCodecParameters{*codec}
 			_, err = receiver.receiveForRid(rid, receiverParameters, streamInfo, result, peekedPackets)
 		}
 		handedToReceiver = err == nil || receiver.ownsStream(streamInfo)
@@ -2813,7 +2851,18 @@ func (pc *PeerConnection) AddTransceiverFromKind(
 		if len(codecs) == 0 {
 			return nil, ErrNoCodecsAvailable
 		}
-		track, err := NewTrackLocalStaticSample(codecs[0].RTPCodecCapability, util.MathRandAlpha(16), util.MathRandAlpha(16))
+		var mediaCodec *RTPCodecParameters
+		for i := range codecs {
+			if !strings.EqualFold(codecs[i].MimeType, MimeTypeRED) {
+				mediaCodec = &codecs[i]
+
+				break
+			}
+		}
+		if mediaCodec == nil {
+			return nil, ErrNoCodecsAvailable
+		}
+		track, err := NewTrackLocalStaticSample(mediaCodec.RTPCodecCapability, util.MathRandAlpha(16), util.MathRandAlpha(16))
 		if err != nil {
 			return nil, err
 		}

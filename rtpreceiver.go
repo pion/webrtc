@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -97,12 +98,44 @@ func (r *RTPReceiver) getParameters(payloads *remoteRTPPayloadTypes) RTPParamete
 		[]RTPTransceiverDirection{RTPTransceiverDirectionRecvonly},
 	)
 	if payloads != nil {
-		parameters.Codecs = payloads.codecs
+		parameters.Codecs = make([]RTPCodecParameters, 0, len(payloads.codecs))
+		for _, codec := range payloads.codecs {
+			if payloads.accepts(codec.PayloadType) {
+				parameters.Codecs = append(parameters.Codecs, codec)
+			}
+		}
 	} else if tr := r.tr.Load(); tr != nil {
 		parameters.Codecs = tr.getCodecs()
 	}
 
 	return parameters
+}
+
+func (r *RTPReceiver) getRTPParametersForStream(
+	payloadType PayloadType,
+	payloads *remoteRTPPayloadTypes,
+) (RTPParameters, PayloadType, error) {
+	if !payloads.accepts(payloadType) {
+		return RTPParameters{}, 0, ErrCodecNotFound
+	}
+	params := r.getParameters(payloads)
+	codec := findCodecByPayload(params.Codecs, payloadType)
+	if codec == nil {
+		return RTPParameters{}, 0, ErrCodecNotFound
+	}
+
+	redPayloadType := findREDPayloadType(payloadType, params.Codecs)
+	if strings.EqualFold(codec.MimeType, MimeTypeRED) {
+		_, primaryPayloadType, attached := primaryPayloadTypeForRED(*codec, params.Codecs)
+		if !attached {
+			return RTPParameters{}, 0, ErrCodecNotFound
+		}
+		redPayloadType = codec.PayloadType
+		codec = findCodecByPayload(params.Codecs, primaryPayloadType)
+	}
+	params.Codecs = []RTPCodecParameters{*codec}
+
+	return params, redPayloadType, nil
 }
 
 // GetParameters describes the current configuration for the encoding and
@@ -188,10 +221,16 @@ func (r *RTPReceiver) startReceive(parameters RTPReceiveParameters) error { //no
 		return io.EOF
 	}
 
-	globalParams := r.getParameters(nil)
+	globalParams := r.getParameters(r.remotePayloadTypes())
 	codec := RTPCodecCapability{}
+	payloadType, payloadTypeFEC := PayloadType(0), PayloadType(0)
 	if len(globalParams.Codecs) != 0 {
 		codec = globalParams.Codecs[0].RTPCodecCapability
+	}
+	if opusCodec, redPayloadType, ok := opusREDCodecParameters(globalParams.Codecs); ok {
+		codec = opusCodec.RTPCodecCapability
+		payloadType = opusCodec.PayloadType
+		payloadTypeFEC = redPayloadType
 	}
 
 	for i := range parameters.Encodings {
@@ -215,12 +254,15 @@ func (r *RTPReceiver) startReceive(parameters RTPReceiveParameters) error { //no
 		streams.streamInfo = createStreamInfo(
 			"",
 			parameters.Encodings[i].SSRC,
-			0, 0, 0, 0, 0,
+			0, 0,
+			payloadType,
+			0,
+			payloadTypeFEC,
 			codec,
 			globalParams.HeaderExtensions,
 		)
 
-		result, err := r.transport.streamsForSSRC(parameters.Encodings[i].SSRC, streams.streamInfo)
+		result, err := r.transport.streamsForSSRC(parameters.Encodings[i].SSRC, streams.streamInfo, r)
 		if err != nil {
 			return err
 		}
@@ -236,7 +278,7 @@ func (r *RTPReceiver) startReceive(parameters RTPReceiveParameters) error { //no
 			rtxCodec.RTCPFeedback = nil
 			rtxCodec.MimeType = MimeTypeRTX
 			streamInfo := createStreamInfo("", rtxSsrc, 0, 0, 0, 0, 0, rtxCodec, globalParams.HeaderExtensions)
-			result, err = r.transport.streamsForSSRC(rtxSsrc, streamInfo)
+			result, err = r.transport.streamsForSSRC(rtxSsrc, streamInfo, nil)
 			if err != nil {
 				return err
 			}
