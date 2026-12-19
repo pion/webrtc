@@ -1514,6 +1514,12 @@ func TestPeerConnection_Renegotiation_CodecPreferences(t *testing.T) {
 	}
 }
 
+func removeCodecAttributes(media *sdp.MediaDescription) {
+	media.Attributes = slices.DeleteFunc(media.Attributes, func(attribute sdp.Attribute) bool {
+		return attribute.Key == "rtpmap" || attribute.Key == "fmtp" || attribute.Key == "rtcp-fb"
+	})
+}
+
 func TestPeerConnection_RemoteOffer_RejectedCodecSection(t *testing.T) {
 	pcOffer, pcAnswer, err := newPair()
 	require.NoError(t, err)
@@ -1530,9 +1536,7 @@ func TestPeerConnection_RemoteOffer_RejectedCodecSection(t *testing.T) {
 	rejected := parsed.MediaDescriptions[1]
 	rejected.MediaName.Port.Value = 0
 	rejected.MediaName.Formats = []string{"120"}
-	rejected.Attributes = slices.DeleteFunc(rejected.Attributes, func(attribute sdp.Attribute) bool {
-		return attribute.Key == "rtpmap" || attribute.Key == "fmtp" || attribute.Key == "rtcp-fb"
-	})
+	removeCodecAttributes(rejected)
 	raw, err := parsed.Marshal()
 	require.NoError(t, err)
 	offer.SDP = string(raw)
@@ -1591,6 +1595,44 @@ func TestNegotiationNotNeededAfterReplaceTrackNil(t *testing.T) {
 
 	assert.NoError(t, pcOffer.Close())
 	assert.NoError(t, pcAnswer.Close())
+}
+
+func TestPeerConnection_AnswerRoleAfterAllMediaRejected(t *testing.T) {
+	offerer, answerer, err := newPair()
+	require.NoError(t, err)
+	defer closePairNow(t, offerer, answerer)
+
+	_, err = offerer.AddTransceiverFromKind(RTPCodecTypeVideo)
+	require.NoError(t, err)
+	offer, err := offerer.CreateOffer(nil)
+	require.NoError(t, err)
+	parsed, err := offer.Unmarshal()
+	require.NoError(t, err)
+	require.Len(t, parsed.MediaDescriptions, 1)
+	video := parsed.MediaDescriptions[0]
+	video.MediaName.Formats = []string{"120"}
+	removeCodecAttributes(video)
+	video.WithValueAttribute("rtpmap", "120 unknown/90000")
+	raw, err := parsed.Marshal()
+	require.NoError(t, err)
+	offer.SDP = string(raw)
+
+	require.NoError(t, answerer.SetRemoteDescription(offer))
+	answer, err := answerer.CreateAnswer(nil)
+	require.NoError(t, err)
+	require.Len(t, answer.parsed.MediaDescriptions, 1)
+	require.Zero(t, answer.parsed.MediaDescriptions[0].MediaName.Port.Value)
+	require.Equal(t, DTLSRoleAuto, dtlsRoleFromSDP(answer.parsed))
+	require.NoError(t, answerer.SetLocalDescription(answer))
+
+	_, err = offerer.AddTransceiverFromKind(RTPCodecTypeAudio)
+	require.NoError(t, err)
+	offer, err = offerer.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, answerer.SetRemoteDescription(offer))
+	answer, err = answerer.CreateAnswer(nil)
+	require.NoError(t, err)
+	require.Equal(t, defaultDtlsRoleAnswer, dtlsRoleFromSDP(answer.parsed))
 }
 
 // Answers must retain the negotiated DTLS role when the offerer changes,
