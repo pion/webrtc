@@ -57,15 +57,15 @@ func TestPeerConnection_Interceptor(t *testing.T) {
 							},
 						)
 					},
-					BindRemoteStreamFn: func(_ *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
-						return interceptor.RTPReaderFunc(func(b []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
+					BindRemoteStreamFn: func(_ *interceptor.StreamInfo, reader interceptor.RTPProcessor) interceptor.RTPProcessor {
+						return interceptor.RTPProcessorFunc(func(b []byte, a interceptor.Attributes) error {
 							if a == nil {
 								a = interceptor.Attributes{}
 							}
 
 							a.Set("attribute", "value")
 
-							return reader.Read(b, a)
+							return reader.Process(b, a)
 						})
 					},
 				}, nil
@@ -152,7 +152,7 @@ func Test_Interceptor_BindUnbind(t *testing.T) { //nolint:cyclop
 		UnbindLocalStreamFn: func(*interceptor.StreamInfo) {
 			atomic.AddUint32(&cntUnbindLocalStream, 1)
 		},
-		BindRemoteStreamFn: func(_ *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
+		BindRemoteStreamFn: func(_ *interceptor.StreamInfo, reader interceptor.RTPProcessor) interceptor.RTPProcessor {
 			atomic.AddUint32(&cntBindRemoteStream, 1)
 
 			return reader
@@ -168,6 +168,8 @@ func Test_Interceptor_BindUnbind(t *testing.T) { //nolint:cyclop
 	}
 	ir := &interceptor.Registry{}
 	ir.Add(&mock_interceptor.Factory{
+		// Placed on the network side, so the RTX stream is bound to it as well.
+		At:               interceptor.PositionNetwork,
 		NewInterceptorFn: func(_ string) (interceptor.Interceptor, error) { return mockInterceptor, nil },
 	})
 
@@ -434,13 +436,6 @@ func testInterceptorNack(t *testing.T, requestNack bool) { //nolint:cyclop
 	pc1, err := api.NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
 
-	pc1Connected := make(chan struct{})
-	pc1.OnConnectionStateChange(func(state PeerConnectionState) {
-		if state == PeerConnectionStateConnected {
-			close(pc1Connected)
-		}
-	})
-
 	track1, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
 	assert.NoError(t, err)
 	sender, err := pc1.AddTrack(track1)
@@ -449,6 +444,7 @@ func testInterceptorNack(t *testing.T, requestNack bool) { //nolint:cyclop
 	pc2, err := NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
 
+	connected := untilConnectionState(PeerConnectionStateConnected, pc1, pc2)
 	done := make(chan struct{})
 	pc2.OnTrack(func(track2 *TrackRemote, _ *RTPReceiver) {
 		for i := range numPackets {
@@ -479,7 +475,7 @@ func testInterceptorNack(t *testing.T, requestNack bool) { //nolint:cyclop
 	err = pc1.SetRemoteDescription(*pc2.LocalDescription())
 	assert.NoError(t, err)
 
-	<-pc1Connected
+	<-connected
 
 	var gotNack atomic.Bool
 	rtcpDone := make(chan struct{})
@@ -558,7 +554,6 @@ func testInterceptorNack(t *testing.T, requestNack bool) { //nolint:cyclop
 // occur, a short grace period ensures no duplicate NACK/RTX messages appear.
 // Any additional NACK or RTX triggers a test failure.
 func TestNackTriggersSingleRTX(t *testing.T) { //nolint:cyclop
-	t.Skip()
 	defer test.TimeOut(time.Second * 10).Stop()
 
 	type RTXTestState struct {

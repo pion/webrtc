@@ -6,6 +6,7 @@
 package webrtc
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -357,5 +358,7 @@ func createStreamInfo(
 		Channels:                          codec.Channels,
 		SDPFmtpLine:                       codec.SDPFmtpLine,
 		RTCPFeedback:                      feedbacks,
+		// An RTX stream is only observed on arrival; its packets are rebuilt into the media stream.
+		Repair: strings.EqualFold(codec.MimeType, MimeTypeRTX),
 	}
 }

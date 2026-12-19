@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -86,26 +87,95 @@ type streamsForSSRCResult struct {
 	rtcpInterceptor interceptor.RTCPReader
 }
 
-// srtpRTPReader pulls merged SRTP packets through their original SSRC's interceptors.
-// Select before reading so interceptors get a real advancing reader and can use their own buffers.
+// srtpRTPReader drives the primary and repair processors from TrackRemote.Read.
 type srtpRTPReader struct {
-	readStream  *srtp.ReadStreamSRTP
-	interceptor interceptor.RTPReader
-	repair      atomic.Pointer[srtpRTPReader]
+	readStream         *srtp.ReadStreamSRTP
+	arrival, recovered interceptor.RTPProcessor
+	repair             atomic.Pointer[srtpRTPReader]
+
+	mu          sync.Mutex
+	pending     []processedRTPPacket
+	firstPacket []byte // Reuse storage for the common case of one output per input.
 }
 
-func (r *srtpRTPReader) Read(in []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
-	stream, err := r.readStream.NextStream()
-	if err != nil {
-		wakeSRTPReadersOnEOF(r.readStream, err)
+type processedRTPPacket struct {
+	packet     []byte
+	attributes interceptor.Attributes
+}
 
-		return 0, a, err
+func (r *srtpRTPReader) bind(i interceptor.Interceptor, info *interceptor.StreamInfo) {
+	r.arrival = i.BindRemoteStream(info, interceptor.RTPProcessorFunc(r.enqueue))
+	r.recovered = r.arrival
+	if recovery, ok := r.arrival.(interceptor.RTPRecoveryProcessor); ok {
+		r.recovered = interceptor.RTPProcessorFunc(recovery.ProcessRecovered)
 	}
-	if repair := r.repair.Load(); repair != nil && stream == repair.readStream {
-		return repair.interceptor.Read(in, a)
+}
+
+// The processor owns the packet bytes during the callback and may emit multiple packets per input.
+func (r *srtpRTPReader) enqueue(packet []byte, attributes interceptor.Attributes) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.pending) == 0 {
+		r.firstPacket = append(r.firstPacket[:0], packet...)
+		packet = r.firstPacket
+	} else {
+		packet = slices.Clone(packet)
+	}
+	r.pending = append(r.pending, processedRTPPacket{packet: packet, attributes: maps.Clone(attributes)})
+
+	return nil
+}
+
+func (r *srtpRTPReader) dequeue(b []byte) (int, interceptor.Attributes, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.pending) == 0 {
+		return 0, nil, false, nil
+	}
+	p := r.pending[0]
+	r.pending[0] = processedRTPPacket{}
+	if len(r.pending) == 1 {
+		r.pending = r.pending[:0]
+	} else {
+		r.pending = r.pending[1:]
+	}
+	if len(p.packet) > len(b) {
+		return 0, nil, true, io.ErrShortBuffer
 	}
 
-	return r.interceptor.Read(in, a)
+	return copy(b, p.packet), p.attributes, true, nil
+}
+
+func (r *srtpRTPReader) Read(b []byte, attributes interceptor.Attributes) (int, interceptor.Attributes, error) {
+	for {
+		for _, source := range [...]*srtpRTPReader{r, r.repair.Load()} {
+			if source != nil {
+				if n, packetAttributes, ok, err := source.dequeue(b); ok {
+					return n, packetAttributes, err
+				}
+			}
+		}
+
+		stream, err := r.readStream.NextStream()
+		if err != nil {
+			wakeSRTPReadersOnEOF(r.readStream, err)
+
+			return 0, attributes, err
+		}
+		n, err := stream.SourceReader().Read(b)
+		if err != nil {
+			wakeSRTPReadersOnEOF(stream, err)
+
+			return n, attributes, err
+		}
+		processor := r.arrival
+		if repair := r.repair.Load(); repair != nil && stream == repair.readStream {
+			processor = repair.arrival
+		}
+		if err = processor.Process(b[:n], attributes); err != nil {
+			return 0, attributes, err
+		}
+	}
 }
 
 func wakeSRTPReadersOnEOF(stream *srtp.ReadStreamSRTP, err error) {
@@ -949,15 +1019,7 @@ func (t *DTLSTransport) streamsForSSRC(
 	}
 
 	rtpReader := &srtpRTPReader{readStream: rtpReadStream}
-	source := rtpReadStream.SourceReader()
-	rtpReader.interceptor = t.api.interceptor.BindRemoteStream(streamInfo, interceptor.RTPReaderFunc(
-		func(in []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
-			n, readErr := source.Read(in)
-			wakeSRTPReadersOnEOF(rtpReadStream, readErr)
-
-			return n, a, readErr
-		},
-	))
+	rtpReader.bind(t.api.interceptor, streamInfo)
 
 	rtcpInterceptor := t.api.interceptor.BindRTCPReader(interceptor.RTCPReaderFunc(
 		func(in []byte, a interceptor.Attributes) (n int, attributes interceptor.Attributes, err error) {
