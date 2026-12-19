@@ -1019,7 +1019,10 @@ func (pc *PeerConnection) CreateAnswer(options *AnswerOptions) (SessionDescripti
 	// https://www.rfc-editor.org/info/rfc8842/#section-5.3
 	if pc.currentLocalDescription != nil && pc.currentRemoteDescription != nil && !restartDTLS {
 		if pc.currentLocalDescription.Type == SDPTypeAnswer {
-			connectionRole = connectionRoleFromDtlsRole(dtlsRoleFromSDP(pc.currentLocalDescription.parsed))
+			// An answer that rejected every media section has no setup role to preserve.
+			if role := dtlsRoleFromSDP(pc.currentLocalDescription.parsed); role != DTLSRoleAuto {
+				connectionRole = connectionRoleFromDtlsRole(role)
+			}
 		} else {
 			switch dtlsRoleFromSDP(pc.currentRemoteDescription.parsed) {
 			case DTLSRoleClient:
