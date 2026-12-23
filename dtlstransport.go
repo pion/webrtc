@@ -50,6 +50,7 @@ type DTLSTransport struct {
 	state                 DTLSTransportState
 	srtpProtectionProfile srtp.ProtectionProfile
 	tlsVersion            string
+	tlsGroup              uint16
 	dtlsCipher            string
 	srtpCipher            string
 	localCryptexMode      srtp.CryptexMode // outbound (send) Cryptex mode
@@ -727,6 +728,7 @@ func (t *DTLSTransport) completeStart(dtlsConn *dtls.DetachedConn) error {
 		return fmt.Errorf("%w: Failed to get DTLS ConnectionState", errDtlsKeyExtractionFailed)
 	}
 	t.tlsVersion = fmt.Sprintf("%04X", connState.NegotiatedVersion())
+	t.tlsGroup = uint16(connState.NegotiatedGroup())
 	t.dtlsCipher = connState.CipherSuiteID.String()
 	t.srtpCipher = ""
 	if err == nil && len(t.remoteCertificate) == 0 {
@@ -1057,6 +1059,7 @@ func (t *DTLSTransport) stats() (TransportStats, []CertificateStats) {
 		ID:         t.statsID,
 		DTLSState:  t.state,
 		TLSVersion: t.tlsVersion,
+		TLSGroup:   t.tlsGroup,
 		DTLSCipher: t.dtlsCipher,
 		SRTPCipher: t.srtpCipher,
 	}
