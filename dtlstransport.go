@@ -29,6 +29,7 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/srtp/v3"
+	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/webrtc/v5/internal/detacheddtls"
 	"github.com/pion/webrtc/v5/internal/netconn"
 	"github.com/pion/webrtc/v5/pkg/rtcerr"
@@ -84,6 +85,10 @@ type streamsForSSRCResult struct {
 	rtpInterceptor  interceptor.RTPReader
 	rtcpReadStream  *srtp.ReadStreamSRTCP
 	rtcpInterceptor interceptor.RTCPReader
+}
+
+var packetAttributesPool = sync.Pool{ //nolint:gochecknoglobals
+	New: func() any { return new(packetio.Attributes) },
 }
 
 // srtpRTPReader pulls merged SRTP packets through their original SSRC's interceptors.
@@ -952,8 +957,18 @@ func (t *DTLSTransport) streamsForSSRC(
 	source := rtpReadStream.SourceReader()
 	rtpReader.interceptor = t.api.interceptor.BindRemoteStream(streamInfo, interceptor.RTPReaderFunc(
 		func(in []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
-			n, readErr := source.Read(in)
+			pooled, _ := packetAttributesPool.Get().(*packetio.Attributes)
+			n, attrs, readErr := readWithAttributes(source, in, *pooled)
 			wakeSRTPReadersOnEOF(rtpReadStream, readErr)
+			if arrival, ok := attrs.Get(arrivalTimeKey{}).(time.Time); ok && readErr == nil {
+				if a == nil {
+					a = make(interceptor.Attributes)
+				}
+				a.SetArrivalTime(arrival)
+			}
+			clear(attrs)
+			*pooled = attrs[:0]
+			packetAttributesPool.Put(pooled)
 
 			return n, a, readErr
 		},

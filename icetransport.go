@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,10 +49,10 @@ type ICETransport struct {
 
 	packetLock        sync.Mutex
 	connectionChanged chan struct{}
-	dtlsHandler       func([]byte) error
+	dtlsHandler       packetHandler
 	dtlsMatcher       func([]byte) bool
 	endpoints         [2]*netconn.Conn
-	pendingPackets    [][]byte
+	pendingPackets    []pendingPacket
 	readLoopDone      chan struct{}
 
 	ctxCancel func()
@@ -59,6 +60,20 @@ type ICETransport struct {
 	loggerFactory logging.LoggerFactory
 
 	log logging.LeveledLogger
+}
+
+// arrivalTimeKey is the packet attribute with the time a packet was read from ICE.
+type arrivalTimeKey struct{}
+
+type packetHandler func(packet []byte, attrs packetio.Attributes) error
+
+type pendingPacket struct {
+	payload    []byte
+	attributes packetio.Attributes
+}
+
+type attributeReader interface {
+	ReadWithAttributes(buf []byte, attrs packetio.Attributes) (int, packetio.Attributes, error)
 }
 
 // GetSelectedCandidatePair returns the selected candidate pair on which packets are sent
@@ -452,7 +467,7 @@ func (t *ICETransport) newEndpoint(kind iceEndpointKind) *netconn.Conn {
 	t.packetLock.Unlock()
 
 	for _, packet := range pending {
-		t.handlePacket(endpoint.Push, packet)
+		t.handlePacket(endpoint.PushWithAttributes, packet.payload, packet.attributes)
 	}
 
 	return endpoint
@@ -467,9 +482,14 @@ func endpointMatcher(kind iceEndpointKind) func([]byte) bool {
 }
 
 func (t *ICETransport) setDTLSHandler(handler func([]byte) error) func() {
+	var packetHandler packetHandler
+	if handler != nil {
+		packetHandler = func(packet []byte, _ packetio.Attributes) error { return handler(packet) }
+	}
+
 	t.packetLock.Lock()
-	t.dtlsHandler = handler
-	var pending [][]byte
+	t.dtlsHandler = packetHandler
+	var pending []pendingPacket
 	if handler != nil {
 		pending = t.takePendingPacketsLocked(matchDTLS)
 	}
@@ -477,7 +497,7 @@ func (t *ICETransport) setDTLSHandler(handler func([]byte) error) func() {
 
 	return func() {
 		for _, packet := range pending {
-			t.handlePacket(handler, packet)
+			t.handlePacket(packetHandler, packet.payload, packet.attributes)
 		}
 	}
 }
@@ -497,8 +517,11 @@ func (t *ICETransport) readLoop(conn net.Conn, done chan<- struct{}) {
 	defer close(done)
 
 	buffer := make([]byte, t.gatherer.api.settingEngine.getReceiveMTU())
+	var attrs packetio.Attributes
 	for {
-		n, err := conn.Read(buffer)
+		n, packetAttrs, err := readWithAttributes(conn, buffer, attrs)
+		arrival := time.Now()
+		attrs = packetAttrs
 		switch {
 		case errors.Is(err, io.EOF), errors.Is(err, ice.ErrClosed):
 			return
@@ -512,11 +535,22 @@ func (t *ICETransport) readLoop(conn net.Conn, done chan<- struct{}) {
 			return
 		}
 
-		t.dispatchPacket(buffer[:n])
+		attrs.Set(arrivalTimeKey{}, arrival)
+		t.dispatchPacket(buffer[:n], attrs)
 	}
 }
 
-func (t *ICETransport) dispatchPacket(packet []byte) {
+// readWithAttributes reads a packet and its attributes, if the reader supports them.
+func readWithAttributes(reader io.Reader, buf []byte, attrs packetio.Attributes) (int, packetio.Attributes, error) {
+	if reader, ok := reader.(attributeReader); ok {
+		return reader.ReadWithAttributes(buf, attrs)
+	}
+	n, err := reader.Read(buf)
+
+	return n, attrs[:0], err
+}
+
+func (t *ICETransport) dispatchPacket(packet []byte, attrs packetio.Attributes) {
 	if len(packet) == 0 {
 		t.log.Warnf("unable to dispatch zero length packet")
 
@@ -524,22 +558,22 @@ func (t *ICETransport) dispatchPacket(packet []byte) {
 	}
 
 	t.packetLock.Lock()
-	var handler func([]byte) error
+	var handler packetHandler
 	switch {
 	case matchDTLS(packet):
 		handler = t.dtlsHandler
 	case matchSRTP(packet):
 		if endpoint := t.endpoints[iceEndpointSRTP]; endpoint != nil {
-			handler = endpoint.Push
+			handler = endpoint.PushWithAttributes
 		}
 	case matchSRTCP(packet):
 		if endpoint := t.endpoints[iceEndpointSRTCP]; endpoint != nil {
-			handler = endpoint.Push
+			handler = endpoint.PushWithAttributes
 		}
 	}
 	if handler == nil {
 		if len(t.pendingPackets) < maxPendingTransportPackets {
-			t.pendingPackets = append(t.pendingPackets, append([]byte(nil), packet...))
+			t.pendingPackets = append(t.pendingPackets, pendingPacket{slices.Clone(packet), slices.Clone(attrs)})
 		} else {
 			t.log.Warnf("no handler for packet starting with %d; pending queue is full", packet[0])
 		}
@@ -549,23 +583,23 @@ func (t *ICETransport) dispatchPacket(packet []byte) {
 	}
 	t.packetLock.Unlock()
 
-	t.handlePacket(handler, packet)
+	t.handlePacket(handler, packet, attrs)
 }
 
-func (t *ICETransport) handlePacket(handler func([]byte) error, packet []byte) {
+func (t *ICETransport) handlePacket(handler packetHandler, packet []byte, attrs packetio.Attributes) {
 	if t.dtlsMatcher != nil && matchDTLS(packet) && !t.dtlsMatcher(packet) {
 		return
 	}
-	if err := handler(packet); err != nil && !errors.Is(err, packetio.ErrFull) {
+	if err := handler(packet, attrs); err != nil && !errors.Is(err, packetio.ErrFull) {
 		t.log.Warnf("failed to dispatch WebRTC packet: %v", err)
 	}
 }
 
-func (t *ICETransport) takePendingPacketsLocked(match func([]byte) bool) [][]byte {
-	matched := make([][]byte, 0, len(t.pendingPackets))
-	remaining := make([][]byte, 0, len(t.pendingPackets))
+func (t *ICETransport) takePendingPacketsLocked(match func([]byte) bool) []pendingPacket {
+	matched := make([]pendingPacket, 0, len(t.pendingPackets))
+	remaining := make([]pendingPacket, 0, len(t.pendingPackets))
 	for _, packet := range t.pendingPackets {
-		if match(packet) {
+		if match(packet.payload) {
 			matched = append(matched, packet)
 		} else {
 			remaining = append(remaining, packet)
