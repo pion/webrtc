@@ -87,25 +87,32 @@ type streamsForSSRCResult struct {
 }
 
 // srtpRTPReader pulls merged SRTP packets through their original SSRC's interceptors.
-// Select before reading so interceptors get a real advancing reader and can use their own buffers.
+// Streams with separate RTX select their source before entering its interceptor chain.
 type srtpRTPReader struct {
 	readStream  *srtp.ReadStreamSRTP
 	interceptor interceptor.RTPReader
 	repair      atomic.Pointer[srtpRTPReader]
+	isOpusRED   bool
 }
 
-func (r *srtpRTPReader) Read(in []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
+func (r *srtpRTPReader) Read(in []byte, attributes interceptor.Attributes) (int, interceptor.Attributes, error) {
+	if r.isOpusRED {
+		// RED can buffer multiple Opus packets from one SRTP packet. Let its
+		// source reader wait for input only after those packets are drained.
+		return r.interceptor.Read(in, attributes)
+	}
+
 	stream, err := r.readStream.NextStream()
 	if err != nil {
 		wakeSRTPReadersOnEOF(r.readStream, err)
 
-		return 0, a, err
+		return 0, attributes, err
 	}
 	if repair := r.repair.Load(); repair != nil && stream == repair.readStream {
-		return repair.interceptor.Read(in, a)
+		return repair.interceptor.Read(in, attributes)
 	}
 
-	return r.interceptor.Read(in, a)
+	return r.interceptor.Read(in, attributes)
 }
 
 func wakeSRTPReadersOnEOF(stream *srtp.ReadStreamSRTP, err error) {
@@ -924,6 +931,7 @@ func (t *DTLSTransport) removeSimulcastStream(srtpReadStream *srtp.ReadStreamSRT
 func (t *DTLSTransport) streamsForSSRC(
 	ssrc SSRC,
 	streamInfo *interceptor.StreamInfo,
+	receiver *RTPReceiver,
 ) (*streamsForSSRCResult, error) {
 	if err := t.wantSRTP(); err != nil {
 		return nil, err
@@ -948,12 +956,28 @@ func (t *DTLSTransport) streamsForSSRC(
 		return nil, err
 	}
 
-	rtpReader := &srtpRTPReader{readStream: rtpReadStream}
+	rtpReader := &srtpRTPReader{
+		readStream: rtpReadStream,
+		isOpusRED: strings.EqualFold(streamInfo.MimeType, MimeTypeOpus) &&
+			streamInfo.PayloadTypeForwardErrorCorrection != 0,
+	}
 	source := rtpReadStream.SourceReader()
+	if rtpReader.isOpusRED {
+		// Apply source selection and deadlines when RED needs a new wire packet,
+		// after it has delivered any buffered recovery packets.
+		source = rtpReadStream
+	}
 	rtpReader.interceptor = t.api.interceptor.BindRemoteStream(streamInfo, interceptor.RTPReaderFunc(
 		func(in []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
 			n, readErr := source.Read(in)
 			wakeSRTPReadersOnEOF(rtpReadStream, readErr)
+			if readErr == nil && rtpReader.isOpusRED && receiver != nil && n >= 2 {
+				// Validate the wire payload before RED can turn it into an allowed
+				// Opus payload. Load the current snapshot for renegotiation updates.
+				if !receiver.remotePayloadTypes().accepts(PayloadType(in[1] & rtpPayloadTypeBitmask)) {
+					return 0, a, ErrCodecNotFound
+				}
+			}
 
 			return n, a, readErr
 		},
