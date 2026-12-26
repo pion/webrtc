@@ -627,6 +627,122 @@ func TestUndeclaredSSRC(t *testing.T) {
 	})
 }
 
+func TestUndeclaredSSRC_ExistingTransceiver(t *testing.T) {
+	lim := test.TimeOut(time.Second * 30)
+	defer lim.Stop()
+
+	report := test.CheckRoutines(t)
+	defer report()
+
+	pcOffer, pcAnswer, err := newPair()
+	require.NoError(t, err)
+	defer closePairNow(t, pcOffer, pcAnswer)
+
+	audioTrack, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeOpus}, "audio", "pion")
+	require.NoError(t, err)
+	_, err = pcOffer.AddTrack(audioTrack)
+	require.NoError(t, err)
+
+	type onTrackEvent struct {
+		track    *TrackRemote
+		receiver *RTPReceiver
+	}
+	onTrackFired := make(chan onTrackEvent, 4)
+	pcAnswer.OnTrack(func(track *TrackRemote, receiver *RTPReceiver) {
+		onTrackFired <- onTrackEvent{track: track, receiver: receiver}
+	})
+
+	require.NoError(t, signalPairWithOptions(pcOffer, pcAnswer, withDisableInitialDataChannel(true)))
+
+	sendDone := make(chan struct{})
+	sendStopped := make(chan struct{})
+	go func() {
+		defer close(sendStopped)
+		sendVideoUntilDone(t, sendDone, []*TrackLocalStaticSample{audioTrack})
+	}()
+	defer func() {
+		close(sendDone)
+		<-sendStopped
+	}()
+
+	var firstEvent onTrackEvent
+	select {
+	case firstEvent = <-onTrackFired:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the initial track")
+	}
+	require.Equal(t, "0", firstEvent.receiver.RTPTransceiver().Mid())
+
+	offer, err := pcOffer.CreateOffer(nil)
+	require.NoError(t, err)
+	offerGatheringComplete := GatheringCompletePromise(pcOffer)
+	require.NoError(t, pcOffer.SetLocalDescription(offer))
+	<-offerGatheringComplete
+
+	offer.SDP = filterSsrc(pcOffer.LocalDescription().SDP)
+	require.NoError(t, pcAnswer.SetRemoteDescription(offer))
+
+	answer, err := pcAnswer.CreateAnswer(nil)
+	require.NoError(t, err)
+	answerGatheringComplete := GatheringCompletePromise(pcAnswer)
+	require.NoError(t, pcAnswer.SetLocalDescription(answer))
+	<-answerGatheringComplete
+	require.NoError(t, pcOffer.SetRemoteDescription(*pcAnswer.LocalDescription()))
+
+	var secondEvent onTrackEvent
+	select {
+	case secondEvent = <-onTrackFired:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the undeclared SSRC track")
+	}
+
+	transceivers := pcAnswer.GetTransceivers()
+	require.Len(t, transceivers, 1)
+	assert.Equal(t, "0", transceivers[0].Mid())
+	assert.Equal(t, "0", secondEvent.receiver.RTPTransceiver().Mid())
+	assert.Equal(t, firstEvent.track.SSRC(), secondEvent.track.SSRC())
+	assert.Equal(t, audioTrack.ID(), secondEvent.track.ID())
+	assert.Equal(t, audioTrack.StreamID(), secondEvent.track.StreamID())
+
+	offer, err = pcOffer.CreateOffer(nil)
+	require.NoError(t, err)
+	offerGatheringComplete = GatheringCompletePromise(pcOffer)
+	require.NoError(t, pcOffer.SetLocalDescription(offer))
+	<-offerGatheringComplete
+
+	require.NoError(t, pcAnswer.SetRemoteDescription(offer))
+
+	answer, err = pcAnswer.CreateAnswer(nil)
+	require.NoError(t, err)
+	answerGatheringComplete = GatheringCompletePromise(pcAnswer)
+	require.NoError(t, pcAnswer.SetLocalDescription(answer))
+	<-answerGatheringComplete
+	require.NoError(t, pcOffer.SetRemoteDescription(*pcAnswer.LocalDescription()))
+
+	packetReceived := make(chan *rtp.Packet, 1)
+	readFailed := make(chan error, 1)
+	go func() {
+		packet, _, readErr := secondEvent.track.ReadRTP()
+		if readErr != nil {
+			readFailed <- readErr
+
+			return
+		}
+		packetReceived <- packet
+	}()
+
+	select {
+	case packet := <-packetReceived:
+		assert.Equal(t, uint32(firstEvent.track.SSRC()), packet.SSRC)
+	case readErr := <-readFailed:
+		require.NoError(t, readErr)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for RTP after restoring a=ssrc")
+	}
+
+	assert.Len(t, pcAnswer.GetTransceivers(), 1)
+}
+
 func TestAddTransceiverFromTrackSendOnly(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
