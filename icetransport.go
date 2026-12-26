@@ -68,6 +68,57 @@ func (t *ICETransport) GetSelectedCandidatePair() (*ICECandidatePair, error) {
 	return NewICECandidatePair(&local, &remote), nil
 }
 
+// RenominateCandidatePair nominates pair, one of this transport's candidate pairs (as
+// GetSelectedCandidatePair or OnSelectedCandidatePairChange give it), as the pair to use.
+// The agent must be controlling with renomination enabled
+// (SettingEngine.SetICERenomination). The remote agent moves to the pair on the
+// nomination, without waiting for its own checks to give up on the current one.
+func (t *ICETransport) RenominateCandidatePair(pair *ICECandidatePair) error {
+	if pair == nil || pair.Local == nil || pair.Remote == nil {
+		return errICECandidatePairNil
+	}
+	agent := t.gatherer.getAgent()
+	if agent == nil {
+		return fmt.Errorf("%w: unable to renominate", errICEAgentNotExist)
+	}
+
+	locals, err := agent.GetLocalCandidates()
+	if err != nil {
+		return err
+	}
+	remotes, err := agent.GetRemoteCandidates()
+	if err != nil {
+		return err
+	}
+	local, remote := matchICECandidate(locals, pair.Local), matchICECandidate(remotes, pair.Remote)
+	if local == nil || remote == nil {
+		return ice.ErrCandidatePairNotFound
+	}
+
+	return agent.RenominateCandidate(local, remote)
+}
+
+// matchICECandidate finds c among candidates by its stats ID, or by its address
+// when the candidate was built from SDP and has no stats ID.
+func matchICECandidate(candidates []ice.Candidate, c *ICECandidate) ice.Candidate {
+	for _, candidate := range candidates {
+		if c.statsID != "" {
+			if candidate.ID() == c.statsID {
+				return candidate
+			}
+
+			continue
+		}
+		if candidate.Address() == c.Address && candidate.Port() == int(c.Port) &&
+			candidate.NetworkType().NetworkShort() == c.Protocol.String() &&
+			candidate.Type().String() == c.Typ.String() {
+			return candidate
+		}
+	}
+
+	return nil
+}
+
 // GetSelectedCandidatePairStats returns the selected candidate pair stats on which packets are sent
 // if there is no selected pair empty stats, false is returned to indicate stats not available.
 func (t *ICETransport) GetSelectedCandidatePairStats() (ICECandidatePairStats, bool) {
