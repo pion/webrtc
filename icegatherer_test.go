@@ -2069,7 +2069,7 @@ func TestICEGatherer_RenominationSendsNomination(t *testing.T) { //nolint:cyclop
 	}
 }
 
-func TestICEGatherer_RenominationSwitchesPair(t *testing.T) { //nolint:cyclop
+func TestICEGatherer_RenominationSwitchesPair(t *testing.T) {
 	lim := test.TimeOut(time.Second * 45)
 	defer lim.Stop()
 
@@ -2083,9 +2083,9 @@ func TestICEGatherer_RenominationSwitchesPair(t *testing.T) { //nolint:cyclop
 	negotiated := true
 	id := uint16(0)
 	offerDC, err := offerPC.CreateDataChannel("renomination-dc", &DataChannelInit{Negotiated: &negotiated, ID: &id})
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	answerDC, err := answerPC.CreateDataChannel("renomination-dc", &DataChannelInit{Negotiated: &negotiated, ID: &id})
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	answerDC.OnMessage(func(msg DataChannelMessage) {
 		select {
 		case recvCh <- string(msg.Data):
@@ -2093,116 +2093,47 @@ func TestICEGatherer_RenominationSwitchesPair(t *testing.T) { //nolint:cyclop
 		}
 	})
 
-	connected := make(chan struct{})
-	offerPC.OnICEConnectionStateChange(func(state ICEConnectionState) {
-		if state == ICEConnectionStateConnected {
-			select {
-			case <-connected:
-			default:
-				close(connected)
-			}
-		}
-	})
-
-	var flushHostOnce sync.Once
-	flushHosts := func() {
-		flushHostOnce.Do(func() {
-			assert.NoError(t, offerSender.flushHost())
-			assert.NoError(t, answerSender.flushHost())
-		})
-	}
-
+	connected := untilConnectionState(PeerConnectionStateConnected, offerPC, answerPC)
 	startTrickleRenomination(t, offerPC, answerPC, offerSender, answerSender)
-	assert.NoError(t, offerSender.errValue())
-	assert.NoError(t, answerSender.errValue())
-
-	// Fallback: release host candidates even if the initial selection check stalls.
-	go func() {
-		time.Sleep(time.Second)
-		flushHosts()
-	}()
+	require.NoError(t, offerSender.errValue())
+	require.NoError(t, answerSender.errValue())
 
 	select {
 	case <-connected:
 	case <-time.After(15 * time.Second):
-		agent := getAgent(t, offerPC)
-		assert.Fail(t, "timed out waiting for initial connection; pairs: %s", candidatePairSummary(t, agent))
+		require.Failf(t, "timed out waiting for initial connection", "pairs: %s", candidatePairSummary(t, getAgent(t, offerPC)))
 	}
-
-	var initialRemoteType ice.CandidateType
-	if !assert.Eventuallyf(
-		t, func() bool {
-			if pair := selectedCandidatePair(t, offerPC); pair == nil {
-				return false
-			} else {
-				initialRemoteType = pair.Remote.Type()
-
-				return initialRemoteType == ice.CandidateTypeServerReflexive ||
-					initialRemoteType == ice.CandidateTypePeerReflexive
-			}
-		},
-		12*time.Second, 30*time.Millisecond,
-		"expected to start on a srflx/prflx remote candidate (got %s)", initialRemoteType,
-	) {
-		flushHosts()
-		assert.Fail(t, "expected to start on a srflx/prflx remote candidate")
-	}
-
-	flushHosts()
 
 	waitDataChannelOpen(t, offerDC)
 	waitDataChannelOpen(t, answerDC)
+
+	// Releasing host candidates can trigger automatic renomination immediately.
+	// Record the initial path and send data on it before releasing them.
+	transport := offerPC.SCTP().Transport().ICETransport()
+	initialPair, err := transport.GetSelectedCandidatePair()
+	require.NoError(t, err)
+	require.NotNil(t, initialPair)
+	require.Contains(t, []ICECandidateType{ICECandidateTypeSrflx, ICECandidateTypePrflx}, initialPair.Remote.Typ)
+	initialStat, ok := transport.GetSelectedCandidatePairStats()
+	require.True(t, ok, "missing initial selected pair stats")
 	sendAndExpect(t, offerDC, recvCh, "before-switch")
 
-	initialPair := selectedCandidatePair(t, offerPC)
-	initialStat, initialStatOK := getAgent(t, offerPC).GetSelectedCandidatePairStats()
-	t.Logf("initial selected pair: %s<->%s (%s/%s)", initialPair.Local.Address(), initialPair.Remote.Address(), initialPair.Local.Type(), initialPair.Remote.Type())
+	require.NoError(t, offerSender.flushHost())
+	require.NoError(t, answerSender.flushHost())
 
-	waitForTwoRemoteCandidates(t, offerPC)
-	waitForTwoRemoteCandidates(t, answerPC)
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		pair, err := transport.GetSelectedCandidatePair()
+		require.NoError(collect, err)
+		require.NotNil(collect, pair)
+		assert.Equal(collect, ICECandidateTypeHost, pair.Local.Typ)
+		assert.Equal(collect, ICECandidateTypeHost, pair.Remote.Typ)
+		assert.NotEqual(collect, initialPair.Remote.Address, pair.Remote.Address)
+	}, 10*time.Second, 50*time.Millisecond, "expected automatic renomination to a different host address")
 
-	assert.True(t, initialStatOK, "missing initial selected pair stats")
-
-	switchLocal, switchRemote := findSwitchTarget(t, offerPC, initialStat.RemoteCandidateID)
-	assert.NotNil(t, switchLocal)
-	assert.NotNil(t, switchRemote)
-	assert.NotNil(t, switchLocal.Type())
-	assert.NotNil(t, switchRemote.Type())
-	assert.False(t, switchLocal.Equal(switchRemote), "switch local and remote candidates should be different")
-
-	t.Logf("renomination target: %s/%s -> %s/%s", switchLocal.Address(), switchLocal.Type(), switchRemote.Address(), switchRemote.Type())
-
-	agent := getAgent(t, offerPC)
-	if !assert.Eventually(t, func() bool {
-		pair := selectedCandidatePair(t, offerPC)
-		if pair != nil && pair.Local.Equal(switchLocal) && pair.Remote.Equal(switchRemote) {
-			return true
-		}
-
-		if err := agent.RenominateCandidate(switchLocal, switchRemote); err != nil {
-			t.Logf("renomination attempt: %v", err)
-		}
-
-		return false
-	}, 10*time.Second, 50*time.Millisecond, "selected pair should change after renomination") {
-		assert.Fail(t, "selected pair did not switch; pairs: %s", candidatePairSummary(t, agent))
-	}
-
-	finalStat, ok := agent.GetSelectedCandidatePairStats()
-	assert.True(t, ok)
-	assert.NotEqual(t, initialStat.RemoteCandidateID, finalStat.RemoteCandidateID, "selected pair should change after renomination")
-
-	finalLocal := findCandidateByID(t, agent, finalStat.LocalCandidateID, true)
-	finalRemote := findCandidateByID(t, agent, finalStat.RemoteCandidateID, false)
-	assert.NotNil(t, finalLocal)
-	assert.NotNil(t, finalRemote)
-	assert.Equal(t, ice.CandidateTypeHost, finalLocal.Type())
-	assert.NotEqual(t, ice.CandidateTypeServerReflexive, finalRemote.Type())
-
-	finalPair := selectedCandidatePair(t, offerPC)
-	assert.NotNil(t, finalPair)
+	finalStat, ok := transport.GetSelectedCandidatePairStats()
+	require.True(t, ok, "missing final selected pair stats")
+	assert.NotEqual(t, initialStat.RemoteCandidateID, finalStat.RemoteCandidateID)
 	sendAndExpect(t, offerDC, recvCh, "after-switch")
-	assert.False(t, initialPair.Remote.Equal(finalPair.Remote), "expected remote candidate to change after renomination")
 }
 
 func TestICEGatherer_GracefulCloseDuringAgentActivity(t *testing.T) {
@@ -2590,9 +2521,7 @@ func buildStagedRenominationPair(
 	offerSE.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	offerSE.SetNetworkTypes([]NetworkType{NetworkTypeUDP4})
 	offerSE.SetICETimeouts(5*time.Second, 15*time.Second, 200*time.Millisecond)
-	// prefer srflx/prflx nomination first so the test reliably observes the switch to host via renomination.
 	offerSE.SetSrflxAcceptanceMinWait(0)
-	offerSE.SetHostAcceptanceMinWait(3 * time.Second)
 	configuredRenominationOptions := append([]RenominationOption{WithRenominationInterval(200 * time.Millisecond)}, renominationOptions...)
 	assert.NoError(t, offerSE.SetICERenomination(configuredRenominationOptions...))
 
@@ -2602,7 +2531,6 @@ func buildStagedRenominationPair(
 	answerSE.SetNetworkTypes([]NetworkType{NetworkTypeUDP4})
 	answerSE.SetICETimeouts(5*time.Second, 15*time.Second, 200*time.Millisecond)
 	answerSE.SetSrflxAcceptanceMinWait(0)
-	answerSE.SetHostAcceptanceMinWait(3 * time.Second)
 	assert.NoError(t, answerSE.SetICERenomination(configuredRenominationOptions...))
 	if bindingHandler != nil {
 		answerSE.SetICEBindingRequestHandler(bindingHandler)
@@ -2668,18 +2596,25 @@ func startTrickleRenomination(
 	t.Helper()
 
 	_, err := offerPC.CreateDataChannel("renomination-data", nil)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	offer, err := offerPC.CreateOffer(nil)
-	assert.NoError(t, err)
-	assert.NoError(t, offerPC.SetLocalDescription(offer))
-	assert.NoError(t, answerPC.SetRemoteDescription(offer))
+	require.NoError(t, err)
+	offerGatheringDone := GatheringCompletePromise(offerPC)
+	require.NoError(t, offerPC.SetLocalDescription(offer))
+	require.NoError(t, answerPC.SetRemoteDescription(offer))
 
 	answer, err := answerPC.CreateAnswer(nil)
-	assert.NoError(t, err)
-	assert.NoError(t, answerPC.SetLocalDescription(answer))
-	assert.NoError(t, offerPC.SetRemoteDescription(*answerPC.LocalDescription()))
+	require.NoError(t, err)
+	answerGatheringDone := GatheringCompletePromise(answerPC)
+	require.NoError(t, answerPC.SetLocalDescription(answer))
+	// LocalDescription may already include host candidates that are staged for later.
+	require.NoError(t, offerPC.SetRemoteDescription(answer))
 
-	assert.NoError(t, offerSender.flushSrflx())
-	assert.NoError(t, answerSender.flushSrflx())
+	require.NoError(t, offerSender.flushSrflx())
+	require.NoError(t, answerSender.flushSrflx())
+
+	// Both host queues must be complete before the tests flush them.
+	<-offerGatheringDone
+	<-answerGatheringDone
 }
