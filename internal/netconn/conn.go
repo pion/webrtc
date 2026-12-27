@@ -40,7 +40,12 @@ func New(config Config) *Conn {
 
 // Push supplies one inbound packet.
 func (c *Conn) Push(packet []byte) error {
-	_, err := c.buffer.Write(packet, nil)
+	return c.PushWithAttributes(packet, nil)
+}
+
+// PushWithAttributes supplies one inbound packet and its metadata.
+func (c *Conn) PushWithAttributes(packet []byte, attrs packetio.Attributes) error {
+	_, err := c.buffer.Write(packet, attrs)
 
 	return err
 }
@@ -50,6 +55,11 @@ func (c *Conn) Read(p []byte) (int, error) {
 	n, _, err := c.buffer.Read(p, nil)
 
 	return n, err
+}
+
+// ReadWithAttributes reads one inbound packet and replaces attrs with its metadata.
+func (c *Conn) ReadWithAttributes(p []byte, attrs packetio.Attributes) (int, packetio.Attributes, error) {
+	return c.buffer.Read(p, attrs)
 }
 
 // Write writes one outbound packet.
