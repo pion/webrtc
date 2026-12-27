@@ -33,3 +33,5 @@ require (
 	golang.org/x/sys v0.41.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 )
+
+replace github.com/pion/interceptor => github.com/dragos-oancea/interceptor v0.0.0-20261215161225-015291e4d77b
