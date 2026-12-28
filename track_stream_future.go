@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/pion/rtp"
-	"github.com/pion/srtp/v3"
+	"github.com/pion/srtp/v4"
 	"github.com/pion/transport/v5/deadline"
 )
 

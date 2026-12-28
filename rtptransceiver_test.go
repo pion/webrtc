@@ -252,34 +252,6 @@ func Test_RTPTransceiver_UnattachedRTX(t *testing.T) {
 	closePairNow(t, offerPC, answerPC)
 }
 
-func Test_ParseExtensionFromPaddingOnlyPacket(t *testing.T) {
-	buf := []byte{
-		176, 114, 15, 39, 0, 0, 0, 0, 209, 108, 221, 2, 190,
-		222, 0, 2, 64, 49, 176, 102, 49, 0, 1, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255,
-	}
-	mid, rid, rsid, paddingOnly, err := handleUnknownRTPPacket(buf, uint8(4), uint8(10), uint8(11))
-	assert.NoError(t, err)
-
-	assert.Equal(t, mid, "1")
-	assert.Equal(t, rid, "")
-	assert.Equal(t, rsid, "f")
-	assert.Equal(t, paddingOnly, true)
-}
-
 // Use a literal offer so this regression cannot be hidden by the offerer's own
 // payload mapping. H265 levels are compatible, but their payload identities and
 // format parameters must still be preserved in the answer.

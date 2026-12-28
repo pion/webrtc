@@ -19,7 +19,7 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
-	"github.com/pion/srtp/v3"
+	"github.com/pion/srtp/v4"
 )
 
 // trackStreams maintains a mapping of RTP/RTCP streams to a specific track

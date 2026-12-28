@@ -345,6 +345,23 @@ func (m *MediaEngine) RegisterFeedback(feedback RTCPFeedback, typ RTPCodecType) 
 	}
 }
 
+type simulcastExtensionIDs struct {
+	mid, rid, rsid uint8
+}
+
+func (m *MediaEngine) simulcastExtensionIDs() *simulcastExtensionIDs {
+	id := func(uri string) uint8 {
+		value, audio, video := m.getHeaderExtensionID(RTPHeaderExtensionCapability{uri})
+		if !audio && !video {
+			return 0
+		}
+
+		return uint8(value) //nolint:gosec // G115
+	}
+
+	return &simulcastExtensionIDs{id(sdp.SDESMidURI), id(sdp.SDESRTPStreamIDURI), id(sdp.SDESRepairRTPStreamIDURI)}
+}
+
 // getHeaderExtensionID returns the negotiated ID for a header extension.
 // If the Header Extension isn't enabled ok will be false.
 func (m *MediaEngine) getHeaderExtensionID(extension RTPHeaderExtensionCapability) (

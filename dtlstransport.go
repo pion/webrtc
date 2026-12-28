@@ -13,6 +13,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -28,7 +29,7 @@ import (
 	"github.com/pion/interceptor"
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
-	"github.com/pion/srtp/v3"
+	"github.com/pion/srtp/v4"
 	"github.com/pion/webrtc/v5/internal/detacheddtls"
 	"github.com/pion/webrtc/v5/internal/netconn"
 	"github.com/pion/webrtc/v5/pkg/rtcerr"
@@ -87,34 +88,71 @@ type streamsForSSRCResult struct {
 	rtcpInterceptor interceptor.RTCPReader
 }
 
-// srtpRTPReader pulls merged SRTP packets through their original SSRC's interceptors.
-// Select before reading so interceptors get a real advancing reader and can use their own buffers.
+// srtpRTPReader dispatches merged SRTP packets through their original SSRC's processor.
 type srtpRTPReader struct {
-	readStream  *srtp.ReadStreamSRTP
-	interceptor interceptor.RTPReader
-	repair      atomic.Pointer[srtpRTPReader]
+	readStream *srtp.ReadStreamSRTP
+	processor  interceptor.RTPProcessor
+	repair     atomic.Pointer[srtpRTPReader]
+
+	mu      sync.Mutex // SRTP requires serialized reads.
+	output  []processedRTP
+	pending []processedRTP
 }
 
-func (r *srtpRTPReader) Read(in []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
-	stream, err := r.readStream.NextStream()
-	if err != nil {
-		wakeSRTPReadersOnEOF(r.readStream, err)
-
-		return 0, a, err
-	}
-	if repair := r.repair.Load(); repair != nil && stream == repair.readStream {
-		return repair.interceptor.Read(in, a)
-	}
-
-	return r.interceptor.Read(in, a)
+type processedRTP struct {
+	packet     []byte
+	attributes interceptor.Attributes
 }
 
-func wakeSRTPReadersOnEOF(stream *srtp.ReadStreamSRTP, err error) {
-	if errors.Is(err, io.EOF) {
-		// A closed SRTP stream can have multiple readers. Expiring its deadline
-		// wakes readers still blocked on it.
-		_ = stream.SetReadDeadline(time.Now())
+// Process ends the interceptor chain. Packets are only valid during the
+// call, so keep our own copies and reuse their storage on the next read.
+func (r *srtpRTPReader) Process(packet []byte, attributes interceptor.Attributes) error {
+	i := len(r.output)
+	r.output = slices.Grow(r.output, 1)[:i+1]
+	r.output[i].packet = append(r.output[i].packet[:0], packet...)
+	r.output[i].attributes = attributes
+
+	return nil
+}
+
+func (r *srtpRTPReader) Read(in []byte, attributes interceptor.Attributes) (int, interceptor.Attributes, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	// A processor can drop a packet or emit several for a single input.
+	for len(r.pending) == 0 {
+		n, err := r.readStream.Read(in)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				// Other tracks may have opened the same closed SSRC.
+				_ = r.readStream.SetReadDeadline(time.Now())
+			}
+
+			return n, attributes, err
+		}
+		if n < 12 {
+			continue
+		}
+		source := r
+		if repair := r.repair.Load(); repair != nil && binary.BigEndian.Uint32(in[8:12]) == repair.readStream.GetSSRC() {
+			source = repair
+		}
+		source.output = source.output[:0]
+		if err = source.processor.Process(in[:n], attributes); err != nil {
+			return 0, nil, err
+		}
+		r.pending = source.output
 	}
+
+	packet := r.pending[0]
+	r.pending[0].attributes = nil
+	r.pending = r.pending[1:]
+	n := copy(in, packet.packet)
+	if n < len(packet.packet) {
+		return n, packet.attributes, io.ErrShortBuffer
+	}
+
+	return n, packet.attributes, nil
 }
 
 // NewDTLSTransport creates a new DTLSTransport.
@@ -951,15 +989,7 @@ func (t *DTLSTransport) streamsForSSRC(
 	}
 
 	rtpReader := &srtpRTPReader{readStream: rtpReadStream}
-	source := rtpReadStream.SourceReader()
-	rtpReader.interceptor = t.api.interceptor.BindRemoteStream(streamInfo, interceptor.RTPReaderFunc(
-		func(in []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
-			n, readErr := source.Read(in)
-			wakeSRTPReadersOnEOF(rtpReadStream, readErr)
-
-			return n, a, readErr
-		},
-	))
+	rtpReader.processor = t.api.interceptor.BindRemoteStream(streamInfo, rtpReader)
 
 	rtcpInterceptor := t.api.interceptor.BindRTCPReader(interceptor.RTCPReaderFunc(
 		func(in []byte, a interceptor.Attributes) (n int, attributes interceptor.Attributes, err error) {
