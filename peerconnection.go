@@ -103,6 +103,13 @@ type PeerConnection struct {
 	interceptorRTCPWriter interceptor.RTCPWriter
 	statsGetter           stats.Getter
 	finalStats            StatsReport
+
+	probes sync.Map // SSRC to ssrcProbe, for SSRCs being read by handleIncomingSSRC
+}
+
+type ssrcProbe struct {
+	stream *srtp.ReadStreamSRTP
+	done   chan struct{}
 }
 
 // NewPeerConnection creates a PeerConnection with the default codecs and interceptors.
@@ -2120,7 +2127,27 @@ func (pc *PeerConnection) startRTPReceivers(remoteDesc *SessionDescription, curr
 	localTransceivers := append([]*RTPTransceiver{}, currentTransceivers...)
 
 	for _, incomingTrack := range incomingTracks {
-		runIfNewReceiver(incomingTrack, localTransceivers, pc.startReceiver)
+		runIfNewReceiver(incomingTrack, localTransceivers, func(incoming trackDetails, receiver *RTPReceiver) {
+			for _, ssrc := range incoming.ssrcs {
+				pc.stopProbe(ssrc)
+			}
+			for _, ssrc := range incoming.rtxSsrc {
+				if ssrc != nil {
+					pc.stopProbe(*ssrc)
+				}
+			}
+			pc.startReceiver(incoming, receiver)
+		})
+	}
+}
+
+// stopProbe waits for the probe of a SSRC to exit, so only the RTPReceiver reads it.
+func (pc *PeerConnection) stopProbe(ssrc SSRC) {
+	if value, ok := pc.probes.Load(ssrc); ok {
+		probe := value.(ssrcProbe) //nolint:forcetypeassert
+		_ = probe.stream.SetReadDeadline(time.Now())
+		<-probe.done
+		_ = probe.stream.SetReadDeadline(time.Time{})
 	}
 }
 
@@ -2392,19 +2419,12 @@ func (pc *PeerConnection) handleIncomingSSRC(rtpStream *srtp.ReadStreamSRTP, ssr
 		return err
 	}
 
-	peekedPackets := []*peekedPacket(nil)
-
 	// if the first packet didn't contain simuilcast IDs, then probe more packets
 	for readCount := 0; (mid == "" || (rid == "" && rsid == "")) && readCount < simulcastProbeCount; {
-		i, attributes, readErr := result.rtpInterceptor.Read(b, nil)
-		if readErr != nil {
-			return readErr
+		// Peek, so the packets are still there for the RTPReceiver.
+		if i, err = rtpStream.Peek(b); err != nil {
+			return err
 		}
-
-		peekedPackets = append(peekedPackets, &peekedPacket{
-			payload:    slices.Clone(b[:i]),
-			attributes: attributes,
-		})
 
 		var paddingOnly bool
 		mid, rid, rsid, paddingOnly, err = handleUnknownRTPPacket(
@@ -2446,7 +2466,7 @@ func (pc *PeerConnection) handleIncomingSSRC(rtpStream *srtp.ReadStreamSRTP, ssr
 				return ErrCodecNotFound
 			}
 			receiverParameters.Codecs = []RTPCodecParameters{*codec}
-			_, err = receiver.receiveForRid(rid, receiverParameters, streamInfo, result, peekedPackets)
+			_, err = receiver.receiveForRid(rid, receiverParameters, streamInfo, result)
 		}
 		handedToReceiver = err == nil || receiver.ownsStream(streamInfo)
 
@@ -2518,7 +2538,13 @@ func (pc *PeerConnection) undeclaredRTPMediaProcessor() { //nolint:cyclop
 			continue
 		}
 
+		probe := ssrcProbe{stream: srtpReadStream, done: make(chan struct{})}
+		pc.probes.Store(SSRC(ssrc), probe)
+
 		go func(rtpStream *srtp.ReadStreamSRTP, ssrc SSRC) {
+			defer close(probe.done)
+			defer pc.probes.Delete(ssrc)
+
 			if err := pc.handleIncomingSSRC(rtpStream, ssrc); err != nil {
 				pc.log.Errorf(incomingUnhandledRTPSsrc, ssrc, err)
 			}

@@ -160,7 +160,7 @@ func TestRTPReceiver_ClosedReceiveForRIDAndRTX(t *testing.T) {
 	}
 	ridStreamInfo := &interceptor.StreamInfo{SSRC: 1111}
 	rtxStreamInfo := &interceptor.StreamInfo{SSRC: 2222}
-	track, err = receiver.receiveForRid("rid", params, ridStreamInfo, &streamsForSSRCResult{}, nil)
+	track, err = receiver.receiveForRid("rid", params, ridStreamInfo, &streamsForSSRCResult{})
 	assert.Nil(t, track)
 	assert.ErrorIs(t, err, io.EOF)
 
@@ -203,7 +203,7 @@ func TestRTPReceiver_ReadRTP_SimulcastNoRace(t *testing.T) {
 			return n, a, nil
 		},
 	)
-	lowTrack, err := receiver.receiveForRid("low", params, &interceptor.StreamInfo{SSRC: 1111}, &streamsForSSRCResult{rtpInterceptor: lowInterceptor}, nil)
+	lowTrack, err := receiver.receiveForRid("low", params, &interceptor.StreamInfo{SSRC: 1111}, &streamsForSSRCResult{rtpInterceptor: lowInterceptor})
 	require.NoError(t, err)
 	lowTrack.mu.Lock()
 	lowTrack.payloadType = 96
@@ -236,7 +236,7 @@ func TestRTPReceiver_ReadRTP_SimulcastNoRace(t *testing.T) {
 			return 0, a, io.EOF
 		},
 	)
-	_, err = receiver.receiveForRid("high", params, &interceptor.StreamInfo{SSRC: 2222}, &streamsForSSRCResult{rtpInterceptor: highInterceptor}, nil)
+	_, err = receiver.receiveForRid("high", params, &interceptor.StreamInfo{SSRC: 2222}, &streamsForSSRCResult{rtpInterceptor: highInterceptor})
 	require.NoError(t, err)
 	receiver.tracks[1].track.mu.Lock()
 	receiver.tracks[1].track.payloadType = 96
@@ -256,7 +256,7 @@ func TestRTPReceiver_ReadRTP_SimulcastNoRace(t *testing.T) {
 			return copy(b, lowPkt), a, nil
 		},
 	)
-	_, err = receiver.receiveForRid("low", params, &interceptor.StreamInfo{SSRC: 1111}, &streamsForSSRCResult{rtpInterceptor: lowInterceptor}, nil)
+	_, err = receiver.receiveForRid("low", params, &interceptor.StreamInfo{SSRC: 1111}, &streamsForSSRCResult{rtpInterceptor: lowInterceptor})
 	require.NoError(t, err)
 
 	wg.Add(1)
@@ -271,7 +271,7 @@ func TestRTPReceiver_ReadRTP_SimulcastNoRace(t *testing.T) {
 		}
 	}()
 	for ssrc := uint32(4444); ssrc < 5444; ssrc++ {
-		_, err = receiver.receiveForRid("low", params, &interceptor.StreamInfo{SSRC: ssrc}, &streamsForSSRCResult{rtpInterceptor: lowInterceptor}, nil)
+		_, err = receiver.receiveForRid("low", params, &interceptor.StreamInfo{SSRC: ssrc}, &streamsForSSRCResult{rtpInterceptor: lowInterceptor})
 		require.NoError(t, err)
 	}
 }

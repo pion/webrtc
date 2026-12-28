@@ -1480,6 +1480,93 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 	})
 }
 
+// Assert that a track gets every packet, in order, when the simulcast probe
+// is still waiting on its SSRC. The probe and the track must not both read it.
+func TestPeerConnection_SimulcastProbe_ConcurrentRead(t *testing.T) { //nolint:cyclop
+	lim := test.TimeOut(time.Second * 30)
+	defer lim.Stop()
+
+	const packetCount = uint16(30)
+
+	mediaEngine := &MediaEngine{}
+	require.NoError(t, mediaEngine.RegisterDefaultCodecs())
+	require.NoError(t, ConfigureSimulcastExtensionHeaders(mediaEngine))
+	pcOffer, pcAnswer, err := NewAPI(WithMediaEngine(mediaEngine)).newPair(Configuration{})
+	require.NoError(t, err)
+	defer closePairNow(t, pcOffer, pcAnswer)
+
+	// Two sections, so an undeclared SSRC can't be resolved without probing.
+	probed, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "probed", "probed")
+	require.NoError(t, err)
+	_, err = pcOffer.AddTrack(probed)
+	require.NoError(t, err)
+	other, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "other", "other")
+	require.NoError(t, err)
+	_, err = pcOffer.AddTrack(other)
+	require.NoError(t, err)
+
+	reading := make(chan struct{})
+	received := make(chan []uint16, 1)
+	pcAnswer.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
+		if track.ID() != probed.ID() {
+			return
+		}
+
+		close(reading)
+		sequenceNumbers := []uint16{}
+		for len(sequenceNumbers) < int(packetCount) {
+			assert.NoError(t, track.SetReadDeadline(time.Now().Add(2*time.Second)))
+			packet, _, readErr := track.ReadRTP()
+			if readErr != nil {
+				break
+			}
+			sequenceNumbers = append(sequenceNumbers, packet.SequenceNumber)
+		}
+		received <- sequenceNumbers
+	})
+
+	connected := untilConnectionState(PeerConnectionStateConnected, pcOffer, pcAnswer)
+	require.NoError(t, signalPairWithModification(pcOffer, pcAnswer, func(sdp string) string {
+		lines, videoSections := []string{}, 0
+		for line := range strings.Lines(sdp) {
+			if strings.HasPrefix(line, "m=video") {
+				videoSections++
+			}
+			if videoSections != 1 || !strings.HasPrefix(line, "a=ssrc") {
+				lines = append(lines, line)
+			}
+		}
+
+		return strings.Join(lines, "")
+	}))
+	<-connected
+
+	expected := []uint16{}
+	send := func() {
+		expected = append(expected, uint16(len(expected)+1)) //nolint:gosec // G115
+		assert.NoError(t, probed.WriteRTP(&rtp.Packet{
+			Header: rtp.Header{Version: 2, SequenceNumber: expected[len(expected)-1]}, Payload: []byte{0x00},
+		}))
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// This packet has no MID or RID. The probe peeks it and waits for another.
+	send()
+
+	// Declare the SSRC, so the track starts reading while the probe is waiting.
+	require.NoError(t, signalPair(pcOffer, pcAnswer))
+	select {
+	case <-reading:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "OnTrack was not called")
+	}
+	for len(expected) < int(packetCount) {
+		send()
+	}
+
+	assert.Equal(t, expected, <-received)
+}
+
 // Assert that CreateOffer returns an error for a RTPSender with no codecs
 // pion/webrtc#1702
 // .
