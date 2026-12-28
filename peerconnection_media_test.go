@@ -1394,7 +1394,8 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 		assert.NoError(t, ConfigureSimulcastExtensionHeaders(mediaEngine))
 
 		pcOffer, pcAnswer, err := NewAPI(WithSettingEngine(SettingEngine{LoggerFactory: &undeclaredSsrcLoggerFactory{unhandledSimulcastError}}), WithMediaEngine(mediaEngine)).newPair(Configuration{})
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		defer closePairNow(t, pcOffer, pcAnswer)
 
 		firstTrack, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "firstTrack", "firstTrack")
 		assert.NoError(t, err)
@@ -1408,6 +1409,7 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 		_, err = pcOffer.AddTrack(secondTrack)
 		assert.NoError(t, err)
 
+		peerConnectionConnected := untilConnectionState(PeerConnectionStateConnected, pcOffer, pcAnswer)
 		require.NoError(t, signalPairWithModification(pcOffer, pcAnswer, func(sessionDescription string) (filtered string) {
 			firstVideo := false
 
@@ -1427,22 +1429,19 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 			return
 		}))
 
-		peerConnectionConnected := untilConnectionState(PeerConnectionStateConnected, pcOffer, pcAnswer)
 		<-peerConnectionConnected
 
-		sequenceNumber := uint16(0)
-		sendRTPPacket := func() {
-			sequenceNumber++
-			// Padded media must still exhaust the simulcast probe budget.
-			assert.NoError(t, firstTrack.WriteRTP(&rtp.Packet{
+		// Padded media must exhaust the probe budget while the SSRC is undeclared.
+		for sequenceNumber := range uint16(simulcastProbeCount + 1) {
+			require.NoError(t, firstTrack.WriteRTP(&rtp.Packet{
 				Header:  rtp.Header{Version: 2, SequenceNumber: sequenceNumber, Padding: true, PaddingSize: 2},
 				Payload: []byte{0x00},
 			}))
-			time.Sleep(20 * time.Millisecond)
 		}
-
-		for ; sequenceNumber <= 5; sequenceNumber++ {
-			sendRTPPacket()
+		select {
+		case <-unhandledSimulcastError:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "padded media did not exhaust the probe budget")
 		}
 
 		trackReceived := make(chan struct{})
@@ -1456,31 +1455,12 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 			close(trackReceived)
 		})
 
-		assert.NoError(t, signalPair(pcOffer, pcAnswer))
-
-		func() {
-			for {
-				select {
-				case <-trackReceived:
-					return
-				default:
-					sendRTPPacket()
-				}
-			}
-		}()
-
-		func() {
-			for {
-				select {
-				case <-unhandledSimulcastError:
-					return
-				default:
-					sendRTPPacket()
-				}
-			}
-		}()
-
-		closePairNow(t, pcOffer, pcAnswer)
+		require.NoError(t, signalPair(pcOffer, pcAnswer))
+		select {
+		case <-trackReceived:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "declared track did not receive buffered RTP")
+		}
 	})
 }
 

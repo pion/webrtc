@@ -52,6 +52,7 @@ type PeerConnection struct {
 	pendingLocalDescription  *SessionDescription
 	currentRemoteDescription *SessionDescription
 	pendingRemoteDescription *SessionDescription
+	remoteDescriptionChanged chan struct{}
 	signalingState           SignalingState
 	iceConnectionState       atomic.Value // ICEConnectionState
 	connectionState          atomic.Value // PeerConnectionState
@@ -144,6 +145,7 @@ func (api *API) NewPeerConnection(configuration Configuration) (*PeerConnection,
 		isClosed:                                &atomic.Bool{},
 		isCloseDone:                             make(chan struct{}),
 		isGracefulCloseDone:                     make(chan struct{}),
+		remoteDescriptionChanged:                make(chan struct{}),
 		isNegotiationNeeded:                     &atomic.Bool{},
 		updateNegotiationNeededFlagOnEmptyChain: &atomic.Bool{},
 		lastOffer:                               "",
@@ -1199,6 +1201,10 @@ func (pc *PeerConnection) setDescription(sd *SessionDescription, op stateChangeO
 				}
 			default:
 				return nextState, &rtcerr.OperationError{Err: fmt.Errorf("%w: %s(%s)", errPeerConnStateChangeInvalid, op, sd.Type)}
+			}
+			if err == nil {
+				close(pc.remoteDescriptionChanged)
+				pc.remoteDescriptionChanged = make(chan struct{})
 			}
 		default:
 			return nextState, &rtcerr.OperationError{Err: fmt.Errorf("%w: %q", errPeerConnStateChangeUnhandled, op)}
@@ -2326,7 +2332,7 @@ func (pc *PeerConnection) declaresSSRC(desc *SessionDescription, ssrc SSRC) bool
 }
 
 func (pc *PeerConnection) handleIncomingSSRC(probe *simulcastProbe, ssrc SSRC) error { //nolint:cyclop
-	remoteDescription := pc.RemoteDescription()
+	remoteDescription, changed := pc.remoteDescriptionWithChange()
 	if remoteDescription == nil {
 		return errPeerConnRemoteDescriptionNil
 	}
@@ -2365,17 +2371,24 @@ func (pc *PeerConnection) handleIncomingSSRC(probe *simulcastProbe, ssrc SSRC) e
 		return errPeerConnSimulcastStreamIDRTPExtensionRequired
 	}
 
-	select {
-	case <-probe.done:
-	case <-pc.isCloseDone:
-		return nil
+	// Renegotiation can assign this SSRC to a receiver even if no more RTP arrives.
+	for ready := false; !ready; {
+		select {
+		case <-probe.done:
+			ready = true
+		case <-changed:
+		case <-pc.isCloseDone:
+			return nil
+		}
+
+		previous := remoteDescription
+		remoteDescription, changed = pc.remoteDescriptionWithChange()
+		if remoteDescription != previous && (remoteDescription == nil || pc.declaresSSRC(remoteDescription, ssrc)) {
+			return nil
+		}
 	}
 	if !probe.identified() {
 		return errPeerConnSimulcastIncomingSSRCFailed
-	}
-	// Renegotiation may have assigned the SSRC while we waited for its RID.
-	if current := pc.RemoteDescription(); current != remoteDescription && (current == nil || pc.declaresSSRC(current, ssrc)) {
-		return nil
 	}
 
 	for _, t := range pc.GetTransceivers() {
@@ -2527,14 +2540,21 @@ func (pc *PeerConnection) undeclaredRTCPMediaProcessor() {
 // determine if setRemoteDescription has already been called.
 // https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-remotedescription
 func (pc *PeerConnection) RemoteDescription() *SessionDescription {
+	desc, _ := pc.remoteDescriptionWithChange()
+
+	return desc
+}
+
+// Snapshot both under the same lock so a probe cannot miss a renegotiation.
+func (pc *PeerConnection) remoteDescriptionWithChange() (*SessionDescription, <-chan struct{}) {
 	pc.mu.RLock()
 	defer pc.mu.RUnlock()
 
 	if pc.pendingRemoteDescription != nil {
-		return pc.pendingRemoteDescription
+		return pc.pendingRemoteDescription, pc.remoteDescriptionChanged
 	}
 
-	return pc.currentRemoteDescription
+	return pc.currentRemoteDescription, pc.remoteDescriptionChanged
 }
 
 // AddICECandidate accepts an ICE candidate string and adds it
