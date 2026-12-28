@@ -1433,7 +1433,11 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 		sequenceNumber := uint16(0)
 		sendRTPPacket := func() {
 			sequenceNumber++
-			assert.NoError(t, firstTrack.WriteRTP(&rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: sequenceNumber}, Payload: []byte{0x00}}))
+			// Padded media must still exhaust the simulcast probe budget.
+			assert.NoError(t, firstTrack.WriteRTP(&rtp.Packet{
+				Header:  rtp.Header{Version: 2, SequenceNumber: sequenceNumber, Padding: true, PaddingSize: 2},
+				Payload: []byte{0x00},
+			}))
 			time.Sleep(20 * time.Millisecond)
 		}
 
@@ -1952,16 +1956,10 @@ func TestPeerConnection_RIDSetRTX(t *testing.T) { //nolint:cyclop
 			ir := &interceptor.Registry{}
 			require.NoError(t, ConfigureNack(mediaEngine, ir))
 			ir.Add(&mock_interceptor.Factory{NewInterceptorFn: func(string) (interceptor.Interceptor, error) {
-				return &mock_interceptor.Interceptor{BindRemoteStreamFn: func(info *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
-					return interceptor.RTPReaderFunc(func(b []byte, attributes interceptor.Attributes) (int, interceptor.Attributes, error) {
-						// Interceptors may supply their own buffer to the underlying reader.
-						scratch := make([]byte, len(b))
-						n, attributes, readErr := reader.Read(scratch, attributes)
-						if readErr != nil {
-							return n, attributes, readErr
-						}
+				return &mock_interceptor.Interceptor{BindRemoteStreamFn: func(info *interceptor.StreamInfo, next interceptor.RTPProcessor) interceptor.RTPProcessor {
+					return interceptor.RTPProcessorFunc(func(b []byte, attributes interceptor.Attributes) error {
 						var header rtp.Header
-						_, readErr = header.Unmarshal(scratch[:n])
+						_, readErr := header.Unmarshal(b)
 						assert.NoError(t, readErr)
 						assert.Equal(t, info.SSRC, header.SSRC)
 						if attributes == nil {
@@ -1969,7 +1967,8 @@ func TestPeerConnection_RIDSetRTX(t *testing.T) { //nolint:cyclop
 						}
 						attributes.Set("interceptor_ssrc", header.SSRC)
 
-						return copy(b, scratch[:n]), attributes, readErr
+						// Interceptors may forward a packet in their own buffer.
+						return next.Process(slices.Clone(b), attributes)
 					})
 				}}, nil
 			}})
@@ -2914,9 +2913,12 @@ func TestPeerConnection_Simulcast_Probe_PacketLoss(t *testing.T) { //nolint:cycl
 			},
 		}
 
-		// Make sure that packets for Stream received before MID/RID don't get dropped
-		if sequenceNumber > 3 {
+		// MID and RID can arrive in different packets. Keep every packet
+		// buffered for the track, including the ones before either ID.
+		switch sequenceNumber {
+		case 4:
 			assert.NoError(t, pkt.SetExtension(midID, []byte("0")))
+		case 5:
 			assert.NoError(t, pkt.SetExtension(ridID, []byte(vp8WriterA.RID())))
 		}
 

@@ -57,15 +57,15 @@ func TestPeerConnection_Interceptor(t *testing.T) {
 							},
 						)
 					},
-					BindRemoteStreamFn: func(_ *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
-						return interceptor.RTPReaderFunc(func(b []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
+					BindRemoteStreamFn: func(_ *interceptor.StreamInfo, next interceptor.RTPProcessor) interceptor.RTPProcessor {
+						return interceptor.RTPProcessorFunc(func(b []byte, a interceptor.Attributes) error {
 							if a == nil {
 								a = interceptor.Attributes{}
 							}
 
 							a.Set("attribute", "value")
 
-							return reader.Read(b, a)
+							return next.Process(b, a)
 						})
 					},
 				}, nil
@@ -152,10 +152,10 @@ func Test_Interceptor_BindUnbind(t *testing.T) { //nolint:cyclop
 		UnbindLocalStreamFn: func(*interceptor.StreamInfo) {
 			atomic.AddUint32(&cntUnbindLocalStream, 1)
 		},
-		BindRemoteStreamFn: func(_ *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
+		BindRemoteStreamFn: func(_ *interceptor.StreamInfo, next interceptor.RTPProcessor) interceptor.RTPProcessor {
 			atomic.AddUint32(&cntBindRemoteStream, 1)
 
-			return reader
+			return next
 		},
 		UnbindRemoteStreamFn: func(_ *interceptor.StreamInfo) {
 			atomic.AddUint32(&cntUnbindRemoteStream, 1)

@@ -13,7 +13,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v5/internal/fmtp"
 )
@@ -567,38 +566,4 @@ func satisfyTypeAndDirection(
 	}
 
 	return nil, localTransceivers
-}
-
-// handleUnknownRTPPacket consumes a single RTP Packet and returns information that is helpful
-// for demuxing and handling an unknown SSRC (usually for Simulcast).
-func handleUnknownRTPPacket(
-	buf []byte,
-	midExtensionID,
-	streamIDExtensionID,
-	repairStreamIDExtensionID uint8,
-) (mid, rid, rsid string, paddingOnly bool, err error) {
-	rp := &rtp.Packet{}
-	if err = rp.Unmarshal(buf); err != nil {
-		return mid, rid, rsid, false, err
-	}
-
-	isPaddingOnlyPacket := rp.Padding && len(rp.Payload) == 0
-
-	if !rp.Header.Extension {
-		return mid, rid, rsid, isPaddingOnlyPacket, nil
-	}
-
-	if payload := rp.GetExtension(midExtensionID); payload != nil {
-		mid = string(payload)
-	}
-
-	if payload := rp.GetExtension(streamIDExtensionID); payload != nil {
-		rid = string(payload)
-	}
-
-	if payload := rp.GetExtension(repairStreamIDExtensionID); payload != nil {
-		rsid = string(payload)
-	}
-
-	return mid, rid, rsid, isPaddingOnlyPacket, nil
 }
