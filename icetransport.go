@@ -348,6 +348,10 @@ func (t *ICETransport) SetRemoteCandidates(remoteCandidates []ICECandidate) erro
 			return err
 		}
 
+		if t.gatherer.ignoresRemoteCandidate(i) {
+			continue
+		}
+
 		if err = agent.AddRemoteCandidate(i); err != nil {
 			return err
 		}
@@ -379,6 +383,10 @@ func (t *ICETransport) AddRemoteCandidate(remoteCandidate *ICECandidate) error {
 	agent := t.gatherer.getAgent()
 	if agent == nil {
 		return fmt.Errorf("%w: unable to add remote candidates", errICEAgentNotExist)
+	}
+
+	if candidate != nil && t.gatherer.ignoresRemoteCandidate(candidate) {
+		return nil
 	}
 
 	return agent.AddRemoteCandidate(candidate)
