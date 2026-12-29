@@ -31,6 +31,8 @@ type trackEncoding struct {
 	context *baseTrackLocalContext
 
 	ssrc, ssrcRTX, ssrcFEC SSRC
+	networkPriority        PriorityType
+	marking                *rtpMarking
 }
 
 // RTPSender allows an application to control how a given Track is encoded and transmitted to a remote peer.
@@ -41,6 +43,8 @@ type RTPSender struct {
 
 	payloadType PayloadType
 	kind        RTPCodecType
+	priority    PriorityType
+	finish      uint64 // protected by the transport's RTP scheduler
 
 	// nolint:godox
 	// TODO(sgotti) remove this when in future we'll avoid replacing
@@ -78,6 +82,7 @@ func (api *API) NewRTPSender(track TrackLocal, transport *DTLSTransport) (*RTPSe
 		stopCalled: make(chan struct{}),
 		id:         id,
 		kind:       track.Kind(),
+		priority:   PriorityTypeLow,
 	}
 
 	r.addEncoding(track)
@@ -126,6 +131,8 @@ func (r *RTPSender) GetParameters() RTPSendParameters {
 			rid = trackEncoding.track.RID()
 		}
 		encodings = append(encodings, RTPEncodingParameters{
+			Priority:        r.priority,
+			NetworkPriority: trackEncoding.networkPriority,
 			RTPCodingParameters: RTPCodingParameters{
 				RID:         rid,
 				SSRC:        trackEncoding.ssrc,
@@ -305,6 +312,27 @@ func (r *RTPSender) ReplaceTrack(track TrackLocal) error { //nolint:cyclop
 	return nil
 }
 
+// Priority applies to the sender as a whole. Network priority may be
+// overridden for each encoding independently.
+func (r *RTPSender) setPriorities(encodings []RTPEncodingParameters) error {
+	if len(encodings) < len(r.trackEncodings) {
+		return errRTPSenderBaseEncodingMismatch
+	}
+	for _, encoding := range encodings {
+		if encoding.Priority < PriorityTypeUnknown || encoding.Priority > PriorityTypeHigh ||
+			encoding.NetworkPriority < PriorityTypeUnknown || encoding.NetworkPriority > PriorityTypeHigh {
+			return ErrUnknownType
+		}
+	}
+
+	r.priority = encodings[0].Priority.orDefault(PriorityTypeLow)
+	for i, track := range r.trackEncodings {
+		track.networkPriority = encodings[i].NetworkPriority
+	}
+
+	return nil
+}
+
 // Send Attempts to set the parameters controlling the sending of media.
 func (r *RTPSender) Send(parameters RTPSendParameters) error {
 	r.mu.Lock()
@@ -318,6 +346,9 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 	case r.hasStopped():
 		// Stop only unbinds once, a track bound after it would never be released
 		return errRTPSenderStopped
+	}
+	if err := r.setPriorities(parameters.Encodings); err != nil {
+		return err
 	}
 
 	for idx := range r.trackEncodings {
@@ -348,6 +379,7 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 				},
 			),
 		)
+		trackEncoding.rtcpInterceptor = r.transport.iceTransport.observeMarkings(trackEncoding.rtcpInterceptor)
 		trackEncoding.context = &baseTrackLocalContext{
 			id:              r.id,
 			params:          rtpParameters,
@@ -379,11 +411,21 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 		rtpInterceptor := r.api.interceptor.BindLocalStream(
 			&trackEncoding.streamInfo,
 			interceptor.RTPWriterFunc(func(header *rtp.Header, payload []byte, _ interceptor.Attributes) (int, error) {
+				scheduler := &r.transport.rtpScheduler
+				if scheduler.enabled.Load() {
+					scheduler.acquire(r, len(payload))
+					defer scheduler.release()
+				}
+
 				return srtpStream.WriteRTP(header, payload)
 			}),
 		)
 
 		writeStream.interceptor.Store(rtpInterceptor)
+	}
+
+	if r.priority != PriorityTypeLow {
+		r.transport.rtpScheduler.enabled.Store(true)
 	}
 
 	close(r.sendCalled)
@@ -401,6 +443,13 @@ func (r *RTPSender) Stop() error {
 		return nil
 	}
 
+	if r.hasSent() {
+		for _, encoding := range r.trackEncodings {
+			if encoding.marking != nil {
+				r.transport.iceTransport.removeMarking(encoding)
+			}
+		}
+	}
 	close(r.stopCalled)
 	r.mu.Unlock()
 

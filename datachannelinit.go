@@ -33,4 +33,8 @@ type DataChannelInit struct {
 
 	// ID overrides the default selection of ID for this channel.
 	ID *uint16
+
+	// Priority specifies this channel's priority. The default is PriorityTypeLow.
+	// Native Go signals the priority in the data channel open message.
+	Priority *PriorityType
 }

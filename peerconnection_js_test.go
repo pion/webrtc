@@ -126,6 +126,50 @@ func TestValueToICEServer(t *testing.T) {
 	}
 }
 
+func TestDataChannelPriorityJS(t *testing.T) {
+	priority := PriorityTypeVeryLow
+	options := dataChannelInitToValue(&DataChannelInit{Priority: &priority})
+	assert.Equal(t, "very-low", options.Get("priority").String())
+	assert.Equal(t, priority, (&DataChannel{underlying: options}).Priority())
+
+	defaults := dataChannelInitToValue(&DataChannelInit{})
+	assert.True(t, defaults.Get("priority").IsUndefined())
+	assert.Equal(t, PriorityTypeLow, (&DataChannel{underlying: defaults}).Priority())
+}
+
+func TestRTPEncodingPriorityJS(t *testing.T) {
+	init := rtpTransceiverInitInitToValue(RTPTransceiverInit{
+		Direction: RTPTransceiverDirectionSendonly,
+		SendEncodings: []RTPEncodingParameters{
+			{
+				RTPCodingParameters: RTPCodingParameters{RID: "q"},
+				Priority:            PriorityTypeMedium,
+				NetworkPriority:     PriorityTypeHigh,
+			},
+			{RTPCodingParameters: RTPCodingParameters{RID: "f"}, Priority: PriorityTypeLow},
+		},
+	})
+	assert.Equal(t, "sendonly", init.Get("direction").String())
+	encodings := init.Get("sendEncodings")
+	assert.Equal(t, 2, encodings.Length())
+	assert.Equal(t, "q", encodings.Index(0).Get("rid").String())
+	assert.Equal(t, "medium", encodings.Index(0).Get("priority").String())
+	assert.Equal(t, "high", encodings.Index(0).Get("networkPriority").String())
+	assert.Equal(t, "f", encodings.Index(1).Get("rid").String())
+	assert.Equal(t, "low", encodings.Index(1).Get("priority").String())
+	assert.True(t, encodings.Index(1).Get("networkPriority").IsUndefined())
+
+	networkOnly := rtpTransceiverInitInitToValue(RTPTransceiverInit{
+		SendEncodings: []RTPEncodingParameters{{NetworkPriority: PriorityTypeVeryLow}},
+	})
+	assert.True(t, networkOnly.Get("direction").IsUndefined())
+	encoding := networkOnly.Get("sendEncodings").Index(0)
+	assert.True(t, encoding.Get("rid").IsUndefined())
+	assert.True(t, encoding.Get("priority").IsUndefined())
+	assert.Equal(t, "very-low", encoding.Get("networkPriority").String())
+	assert.True(t, rtpTransceiverInitInitToValue(RTPTransceiverInit{}).Get("sendEncodings").IsUndefined())
+}
+
 func TestPeerConnectionCanTrickleICECandidatesJS(t *testing.T) {
 	pc := &PeerConnection{
 		underlying: js.ValueOf(map[string]any{"canTrickleIceCandidates": true}),

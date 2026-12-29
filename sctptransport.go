@@ -471,6 +471,7 @@ func (r *SCTPTransport) openAcceptedDataChannel(assoc *sctp.Association, stream 
 		ID:                &sid,
 		Label:             dc.Config.Label,
 		Protocol:          dc.Config.Protocol,
+		Priority:          priorityFromDCEP(dc.Config.Priority),
 		Negotiated:        dc.Config.Negotiated,
 		Ordered:           ordered,
 		MaxPacketLifeTime: maxPacketLifeTime,
