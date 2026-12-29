@@ -7,7 +7,6 @@ package webrtc
 
 import (
 	"sync"
-	"sync/atomic"
 
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/ccfb"
@@ -302,16 +301,21 @@ func ConfigureFlexFEC03(
 	return nil
 }
 
-// interceptorToTrackLocalWriter is an RTPWriter that holds a reference to interceptor.RTPWriter.
-type interceptorToTrackLocalWriter struct{ interceptor atomic.Value } // interceptor.RTPWriter }
+func (t *baseTrackLocalContext) WriteStream() TrackLocalWriter {
+	return t.writeStream
+}
 
 // WriteRTP writes an RTP packet using the underlying interceptor.RTPWriter.
 func (i *interceptorToTrackLocalWriter) WriteRTP(header *rtp.Header, payload []byte) (int, error) {
-	if writer, ok := i.interceptor.Load().(interceptor.RTPWriter); ok && writer != nil {
-		return writer.Write(header, payload, nil)
+	i.mu.Lock()
+	writer := i.interceptor
+	send := i.sample || i.state.translateRTP(header)
+	i.mu.Unlock()
+	if !send || writer == nil {
+		return 0, nil
 	}
 
-	return 0, nil
+	return writer.Write(header, payload, nil)
 }
 
 // Write writes a raw RTP packet using the underlying interceptor.RTPWriter.
