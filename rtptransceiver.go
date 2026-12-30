@@ -21,10 +21,24 @@ type remoteRTPPayloadTypes struct {
 	media   *sdp.MediaDescription
 	formats [256]bool
 	codecs  []RTPCodecParameters
+	rtx     map[PayloadType]PayloadType
 }
 
 func (p *remoteRTPPayloadTypes) accepts(payloadType PayloadType) bool {
 	return p == nil || p.formats[payloadType]
+}
+
+// Resolve apt once per negotiation, keeping the first RTX codec for each primary.
+func rtxPayloadTypes(codecs []RTPCodecParameters, remote *remoteRTPPayloadTypes) map[PayloadType]PayloadType {
+	types := make(map[PayloadType]PayloadType)
+	for _, codec := range codecs {
+		primary, ok := rtxAssociatedPayloadType(codec)
+		if ok && types[primary] == 0 && remote.accepts(primary) && remote.accepts(codec.PayloadType) {
+			types[primary] = codec.PayloadType
+		}
+	}
+
+	return types
 }
 
 // RTPTransceiver represents a combination of an RTPSender and an RTPReceiver that share a common mid.
@@ -86,6 +100,7 @@ func (t *RTPTransceiver) setRemotePayloadTypes(media *sdp.MediaDescription, offe
 			}
 		}
 		payloads.codecs = t.getCodecs()
+		payloads.rtx = rtxPayloadTypes(payloads.codecs, payloads)
 	}
 	t.remotePayloadTypes.Store(payloads)
 }

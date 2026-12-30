@@ -41,8 +41,9 @@ func Test_ORTC_Media(t *testing.T) {
 	seenPacket, seenPacketCancel := context.WithCancel(context.Background())
 	go func() {
 		track := rtpReceiver.Track()
-		_, _, err := track.ReadRTP()
+		packet, _, err := track.ReadRTP()
 		assert.NoError(t, err)
+		assert.NoError(t, rtpSender.WriteRTX(packet))
 
 		seenPacketCancel()
 	}()
