@@ -25,7 +25,7 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
-	"github.com/pion/srtp/v3"
+	"github.com/pion/srtp/v4"
 	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/transport/v5/test"
 	"github.com/pion/webrtc/v5/pkg/media"
@@ -160,7 +160,7 @@ func TestRTPReceiver_ClosedReceiveForRIDAndRTX(t *testing.T) {
 	}
 	ridStreamInfo := &interceptor.StreamInfo{SSRC: 1111}
 	rtxStreamInfo := &interceptor.StreamInfo{SSRC: 2222}
-	track, err = receiver.receiveForRid("rid", params, ridStreamInfo, &streamsForSSRCResult{}, nil)
+	track, err = receiver.receiveForRid("rid", params, ridStreamInfo, &streamsForSSRCResult{})
 	assert.Nil(t, track)
 	assert.ErrorIs(t, err, io.EOF)
 
@@ -203,7 +203,7 @@ func TestRTPReceiver_ReadRTP_SimulcastNoRace(t *testing.T) {
 			return n, a, nil
 		},
 	)
-	lowTrack, err := receiver.receiveForRid("low", params, &interceptor.StreamInfo{SSRC: 1111}, &streamsForSSRCResult{rtpInterceptor: lowInterceptor}, nil)
+	lowTrack, err := receiver.receiveForRid("low", params, &interceptor.StreamInfo{SSRC: 1111}, &streamsForSSRCResult{rtpInterceptor: lowInterceptor})
 	require.NoError(t, err)
 	lowTrack.mu.Lock()
 	lowTrack.payloadType = 96
@@ -236,7 +236,7 @@ func TestRTPReceiver_ReadRTP_SimulcastNoRace(t *testing.T) {
 			return 0, a, io.EOF
 		},
 	)
-	_, err = receiver.receiveForRid("high", params, &interceptor.StreamInfo{SSRC: 2222}, &streamsForSSRCResult{rtpInterceptor: highInterceptor}, nil)
+	_, err = receiver.receiveForRid("high", params, &interceptor.StreamInfo{SSRC: 2222}, &streamsForSSRCResult{rtpInterceptor: highInterceptor})
 	require.NoError(t, err)
 	receiver.tracks[1].track.mu.Lock()
 	receiver.tracks[1].track.payloadType = 96
@@ -256,7 +256,7 @@ func TestRTPReceiver_ReadRTP_SimulcastNoRace(t *testing.T) {
 			return copy(b, lowPkt), a, nil
 		},
 	)
-	_, err = receiver.receiveForRid("low", params, &interceptor.StreamInfo{SSRC: 1111}, &streamsForSSRCResult{rtpInterceptor: lowInterceptor}, nil)
+	_, err = receiver.receiveForRid("low", params, &interceptor.StreamInfo{SSRC: 1111}, &streamsForSSRCResult{rtpInterceptor: lowInterceptor})
 	require.NoError(t, err)
 
 	wg.Add(1)
@@ -271,7 +271,7 @@ func TestRTPReceiver_ReadRTP_SimulcastNoRace(t *testing.T) {
 		}
 	}()
 	for ssrc := uint32(4444); ssrc < 5444; ssrc++ {
-		_, err = receiver.receiveForRid("low", params, &interceptor.StreamInfo{SSRC: ssrc}, &streamsForSSRCResult{rtpInterceptor: lowInterceptor}, nil)
+		_, err = receiver.receiveForRid("low", params, &interceptor.StreamInfo{SSRC: ssrc}, &streamsForSSRCResult{rtpInterceptor: lowInterceptor})
 		require.NoError(t, err)
 	}
 }
@@ -510,16 +510,15 @@ func TestRTPReceiverRTXStreamInfoMimeType(t *testing.T) {
 				require.NoError(t, ConfigureNack(mediaEngine, ir))
 			}
 
-			// Collect the final readers and StreamInfos bound on the receiver side.
 			var boundStreamInfos []*interceptor.StreamInfo
 			mockInterceptor := &mock_interceptor.Interceptor{
 				BindRemoteStreamFn: func(
 					info *interceptor.StreamInfo,
-					reader interceptor.RTPReader,
-				) interceptor.RTPReader {
+					next interceptor.RTPProcessor,
+				) interceptor.RTPProcessor {
 					boundStreamInfos = append(boundStreamInfos, info)
 
-					return reader
+					return next
 				},
 			}
 			ir.Add(&mock_interceptor.Factory{
@@ -740,18 +739,15 @@ func TestRTPReceiverReadPullsRTXProbeThroughTWCC(t *testing.T) {
 	registry.Add(factory)
 	var packetsRead atomic.Int32
 	registry.Add(&mock_interceptor.Factory{NewInterceptorFn: func(string) (interceptor.Interceptor, error) {
-		return &mock_interceptor.Interceptor{BindRemoteStreamFn: func(info *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
-			return interceptor.RTPReaderFunc(func(b []byte, attributes interceptor.Attributes) (int, interceptor.Attributes, error) {
-				n, attributes, readErr := reader.Read(b, attributes)
-				if readErr == nil {
-					var header rtp.Header
-					_, headerErr := header.Unmarshal(b[:n])
-					assert.NoError(t, headerErr)
-					assert.Equal(t, info.SSRC, header.SSRC)
-					packetsRead.Add(1)
-				}
+		return &mock_interceptor.Interceptor{BindRemoteStreamFn: func(info *interceptor.StreamInfo, next interceptor.RTPProcessor) interceptor.RTPProcessor {
+			return interceptor.RTPProcessorFunc(func(b []byte, attributes interceptor.Attributes) error {
+				var header rtp.Header
+				_, headerErr := header.Unmarshal(b)
+				assert.NoError(t, headerErr)
+				assert.Equal(t, info.SSRC, header.SSRC)
+				packetsRead.Add(1)
 
-				return n, attributes, readErr
+				return next.Process(b, attributes)
 			})
 		}}, nil
 	}})
@@ -808,13 +804,17 @@ func TestRTPReceiverReadPullsRTXProbeThroughTWCC(t *testing.T) {
 func TestRTPReceiverInterceptorDiscardsPacket(t *testing.T) {
 	for _, ssrc := range []uint32{1111, 2222} {
 		api := NewAPI()
-		api.interceptor = &mock_interceptor.Interceptor{BindRemoteStreamFn: func(_ *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
-			return interceptor.RTPReaderFunc(func(b []byte, attributes interceptor.Attributes) (int, interceptor.Attributes, error) {
-				if _, _, err := reader.Read(b, attributes); err != nil {
-					return 0, nil, err
+		api.interceptor = &mock_interceptor.Interceptor{BindRemoteStreamFn: func(_ *interceptor.StreamInfo, next interceptor.RTPProcessor) interceptor.RTPProcessor {
+			discard := true
+
+			return interceptor.RTPProcessorFunc(func(b []byte, attributes interceptor.Attributes) error {
+				if discard {
+					discard = false
+
+					return nil
 				}
 
-				return reader.Read(b, nil)
+				return next.Process(b, attributes)
 			})
 		}}
 		receiver, send := newRTXReadTestReceiver(t, api)

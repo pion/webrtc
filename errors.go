@@ -239,6 +239,7 @@ var (
 	errPeerConnRemoteDescriptionWithoutMidValue = errors.New(
 		"remoteDescription contained media section without mid value",
 	)
+	errPeerConnRemoteMediaTypeChanged                = errors.New("remote description changes the media type of a media section")
 	errPeerConnRemoteDescriptionDuplicateMid         = errors.New("remoteDescription contained duplicate mid value")
 	errPeerConnRemoteDescriptionNil                  = errors.New("remoteDescription has not been set yet")
 	errMediaSectionHasExplictSSRCAttribute           = errors.New("media section has an explicit SSRC")

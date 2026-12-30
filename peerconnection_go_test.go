@@ -30,7 +30,7 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
-	"github.com/pion/srtp/v3"
+	"github.com/pion/srtp/v4"
 	"github.com/pion/transport/v5/test"
 	"github.com/pion/transport/v5/vnet"
 	"github.com/pion/turn/v6"
@@ -2602,26 +2602,29 @@ a=rtpmap:111 opus/48000/2
 		require.Equal(t, RTPTransceiverDirectionRecvonly, pc.GetTransceivers()[0].getCurrentDirection())
 	})
 
-	t.Run("text replaces audio", func(t *testing.T) {
+	t.Run("text added to audio", func(t *testing.T) {
 		pc := newPC(t)
-		const audioOffer = "1\n" + audio + "a=mid:1\n"
-		activeOffer := strings.Replace(audioOffer, "setup:actpass", "setup:active", 1)
+		const audioSection = audio + "a=mid:2\n"
+		activeOffer := strings.Replace("2\n"+audioSection, "setup:actpass", "setup:active", 1)
 		require.Equal(t, DTLSRoleServer, dtlsRoleFromSDP(answer(t, pc, activeOffer)))
-		result := answer(t, pc, "1\n"+text)
-		require.Len(t, result.MediaDescriptions, 1)
-		require.Equal(t, "text 0 UDP/TLS/RTP/SAVPF 98", result.MediaDescriptions[0].MediaName.String())
+		result := answer(t, pc, "2 1\n"+audioSection+text)
+		require.Len(t, result.MediaDescriptions, 2)
+		require.Equal(t, []string{"2"}, bundleGroupMids(result))
+		require.Equal(t, "text 0 UDP/TLS/RTP/SAVPF 98", result.MediaDescriptions[1].MediaName.String())
+		require.Equal(t, DTLSRoleServer, dtlsRoleFromSDP(result))
 
 		_, err := pc.CreateDataChannel("test", nil)
 		require.NoError(t, err)
 		reoffer, err := pc.CreateOffer(nil)
 		require.NoError(t, err)
 		sections := reoffer.parsed.MediaDescriptions
-		require.Len(t, sections, 2)
-		require.Equal(t, result.MediaDescriptions[0].MediaName, sections[0].MediaName)
-		require.Equal(t, "1", getMidValue(sections[0]))
-		require.Equal(t, "application", sections[1].MediaName.Media)
-		require.NotEqual(t, "1", getMidValue(sections[1]))
-		require.Equal(t, DTLSRoleServer, dtlsRoleFromSDP(answer(t, pc, audioOffer)))
+		require.Len(t, sections, 3)
+		require.Equal(t, "2", getMidValue(sections[0]))
+		require.Equal(t, result.MediaDescriptions[1].MediaName, sections[1].MediaName)
+		require.Equal(t, "1", getMidValue(sections[1]))
+		require.Equal(t, "application", sections[2].MediaName.Media)
+		require.NotEmpty(t, getMidValue(sections[2]))
+		require.NotContains(t, []string{"2", "1"}, getMidValue(sections[2]))
 	})
 }
 

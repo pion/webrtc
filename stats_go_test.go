@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -493,6 +494,7 @@ func getStatsSamples() []statSample { //nolint:cyclop
 		//nolint:lll
 		RemoteCertificateID: "CF62:AF:88:F7:F3:0F:D6:C4:93:91:1E:AD:52:F0:A4:12:04:F9:48:E7:06:16:BA:A3:86:26:8F:1E:38:1C:48:49",
 		TLSVersion:          "FEFD",
+		TLSGroup:            29,
 		DTLSCipher:          "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
 		SRTPCipher:          "SRTP_AES128_CM_HMAC_SHA1_80",
 	}
@@ -513,6 +515,7 @@ func getStatsSamples() []statSample { //nolint:cyclop
   "localCertificateId": "CFF4:4F:C4:C7:F3:31:6C:B9:D5:AD:19:64:05:9F:2F:E9:00:70:56:1E:BA:92:29:3A:08:CE:1B:27:CF:2D:AB:24",
   "remoteCertificateId": "CF62:AF:88:F7:F3:0F:D6:C4:93:91:1E:AD:52:F0:A4:12:04:F9:48:E7:06:16:BA:A3:86:26:8F:1E:38:1C:48:49",
   "tlsVersion": "FEFD",
+  "tlsGroup": 29,
   "dtlsCipher": "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
   "srtpCipher": "SRTP_AES128_CM_HMAC_SHA1_80"
 }
@@ -2216,4 +2219,78 @@ func TestPeerConnection_GetStats_WhileConnecting(t *testing.T) {
 	<-connected
 	close(done)
 	<-stopped
+}
+
+func assertStatsReferencesResolve(t *testing.T, report StatsReport) {
+	t.Helper()
+
+	for id, stat := range report {
+		raw, err := json.Marshal(stat)
+		require.NoError(t, err)
+
+		var members map[string]any
+		require.NoError(t, json.Unmarshal(raw, &members))
+
+		for key, value := range members {
+			switch {
+			case strings.HasSuffix(key, "Ids"):
+				ids, ok := value.([]any)
+				if !assert.Truef(t, ok, "%s.%s is not a list", id, key) {
+					continue
+				}
+				for _, ref := range ids {
+					refID, _ := ref.(string)
+					_, found := report[refID]
+					assert.Truef(t, found, "%s.%s entry %q can be resolved", id, key, refID)
+				}
+			case strings.HasSuffix(key, "Id"):
+				refID, _ := value.(string)
+				_, found := report[refID]
+				assert.Truef(t, found, "%s.%s %q can be resolved", id, key, refID)
+			}
+		}
+	}
+}
+
+// https://github.com/web-platform-tests/wpt/blob/master/webrtc-stats/supported-stats.https.html
+func TestPeerConnection_GetStats_ReferencesResolve(t *testing.T) {
+	offerPC, answerPC, err := newPair()
+	require.NoError(t, err)
+	defer closePairNow(t, offerPC, answerPC)
+
+	var tracks []*TrackLocalStaticSample
+	for _, pc := range []*PeerConnection{offerPC, answerPC} {
+		for _, codec := range []RTPCodecCapability{{MimeType: MimeTypeVP8}, {MimeType: MimeTypeOpus}} {
+			track, trackErr := NewTrackLocalStaticSample(codec, "track", "pion")
+			require.NoError(t, trackErr)
+			_, err = pc.AddTrack(track)
+			require.NoError(t, err)
+			tracks = append(tracks, track)
+		}
+	}
+
+	_, err = offerPC.CreateDataChannel("dc", nil)
+	require.NoError(t, err)
+
+	var received atomic.Int64
+	for _, pc := range []*PeerConnection{offerPC, answerPC} {
+		pc.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
+			if _, _, readErr := track.ReadRTP(); readErr == nil {
+				received.Add(1)
+			}
+		})
+	}
+
+	require.NoError(t, signalPairForStats(offerPC, answerPC))
+
+	assert.Eventually(t, func() bool {
+		for _, track := range tracks {
+			assert.NoError(t, track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: time.Second / 30}))
+		}
+
+		return received.Load() == int64(len(tracks))
+	}, 5*time.Second, 20*time.Millisecond)
+
+	assertStatsReferencesResolve(t, offerPC.GetStats())
+	assertStatsReferencesResolve(t, answerPC.GetStats())
 }

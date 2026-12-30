@@ -1394,7 +1394,8 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 		assert.NoError(t, ConfigureSimulcastExtensionHeaders(mediaEngine))
 
 		pcOffer, pcAnswer, err := NewAPI(WithSettingEngine(SettingEngine{LoggerFactory: &undeclaredSsrcLoggerFactory{unhandledSimulcastError}}), WithMediaEngine(mediaEngine)).newPair(Configuration{})
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		defer closePairNow(t, pcOffer, pcAnswer)
 
 		firstTrack, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "firstTrack", "firstTrack")
 		assert.NoError(t, err)
@@ -1408,6 +1409,7 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 		_, err = pcOffer.AddTrack(secondTrack)
 		assert.NoError(t, err)
 
+		peerConnectionConnected := untilConnectionState(PeerConnectionStateConnected, pcOffer, pcAnswer)
 		require.NoError(t, signalPairWithModification(pcOffer, pcAnswer, func(sessionDescription string) (filtered string) {
 			firstVideo := false
 
@@ -1427,18 +1429,19 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 			return
 		}))
 
-		peerConnectionConnected := untilConnectionState(PeerConnectionStateConnected, pcOffer, pcAnswer)
 		<-peerConnectionConnected
 
-		sequenceNumber := uint16(0)
-		sendRTPPacket := func() {
-			sequenceNumber++
-			assert.NoError(t, firstTrack.WriteRTP(&rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: sequenceNumber}, Payload: []byte{0x00}}))
-			time.Sleep(20 * time.Millisecond)
+		// Padded media must exhaust the probe budget while the SSRC is undeclared.
+		for sequenceNumber := range uint16(simulcastProbeCount + 1) {
+			require.NoError(t, firstTrack.WriteRTP(&rtp.Packet{
+				Header:  rtp.Header{Version: 2, SequenceNumber: sequenceNumber, Padding: true, PaddingSize: 2},
+				Payload: []byte{0x00},
+			}))
 		}
-
-		for ; sequenceNumber <= 5; sequenceNumber++ {
-			sendRTPPacket()
+		select {
+		case <-unhandledSimulcastError:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "padded media did not exhaust the probe budget")
 		}
 
 		trackReceived := make(chan struct{})
@@ -1452,32 +1455,100 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 			close(trackReceived)
 		})
 
-		assert.NoError(t, signalPair(pcOffer, pcAnswer))
-
-		func() {
-			for {
-				select {
-				case <-trackReceived:
-					return
-				default:
-					sendRTPPacket()
-				}
-			}
-		}()
-
-		func() {
-			for {
-				select {
-				case <-unhandledSimulcastError:
-					return
-				default:
-					sendRTPPacket()
-				}
-			}
-		}()
-
-		closePairNow(t, pcOffer, pcAnswer)
+		require.NoError(t, signalPair(pcOffer, pcAnswer))
+		select {
+		case <-trackReceived:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "declared track did not receive buffered RTP")
+		}
 	})
+}
+
+// Assert that a track gets every packet, in order, when the simulcast probe
+// is still waiting on its SSRC. The probe and the track must not both read it.
+func TestPeerConnection_SimulcastProbe_ConcurrentRead(t *testing.T) { //nolint:cyclop
+	lim := test.TimeOut(time.Second * 30)
+	defer lim.Stop()
+
+	const packetCount = uint16(30)
+
+	mediaEngine := &MediaEngine{}
+	require.NoError(t, mediaEngine.RegisterDefaultCodecs())
+	require.NoError(t, ConfigureSimulcastExtensionHeaders(mediaEngine))
+	pcOffer, pcAnswer, err := NewAPI(WithMediaEngine(mediaEngine)).newPair(Configuration{})
+	require.NoError(t, err)
+	defer closePairNow(t, pcOffer, pcAnswer)
+
+	// Two sections, so an undeclared SSRC can't be resolved without probing.
+	probed, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "probed", "probed")
+	require.NoError(t, err)
+	_, err = pcOffer.AddTrack(probed)
+	require.NoError(t, err)
+	other, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "other", "other")
+	require.NoError(t, err)
+	_, err = pcOffer.AddTrack(other)
+	require.NoError(t, err)
+
+	reading := make(chan struct{})
+	received := make(chan []uint16, 1)
+	pcAnswer.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
+		if track.ID() != probed.ID() {
+			return
+		}
+
+		close(reading)
+		sequenceNumbers := []uint16{}
+		for len(sequenceNumbers) < int(packetCount) {
+			assert.NoError(t, track.SetReadDeadline(time.Now().Add(2*time.Second)))
+			packet, _, readErr := track.ReadRTP()
+			if readErr != nil {
+				break
+			}
+			sequenceNumbers = append(sequenceNumbers, packet.SequenceNumber)
+		}
+		received <- sequenceNumbers
+	})
+
+	connected := untilConnectionState(PeerConnectionStateConnected, pcOffer, pcAnswer)
+	require.NoError(t, signalPairWithModification(pcOffer, pcAnswer, func(sdp string) string {
+		lines, videoSections := []string{}, 0
+		for line := range strings.Lines(sdp) {
+			if strings.HasPrefix(line, "m=video") {
+				videoSections++
+			}
+			if videoSections != 1 || !strings.HasPrefix(line, "a=ssrc") {
+				lines = append(lines, line)
+			}
+		}
+
+		return strings.Join(lines, "")
+	}))
+	<-connected
+
+	expected := []uint16{}
+	send := func() {
+		expected = append(expected, uint16(len(expected)+1)) //nolint:gosec // G115
+		assert.NoError(t, probed.WriteRTP(&rtp.Packet{
+			Header: rtp.Header{Version: 2, SequenceNumber: expected[len(expected)-1]}, Payload: []byte{0x00},
+		}))
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// This packet has no MID or RID. The probe peeks it and waits for another.
+	send()
+
+	// Declare the SSRC, so the track starts reading while the probe is waiting.
+	require.NoError(t, signalPair(pcOffer, pcAnswer))
+	select {
+	case <-reading:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "OnTrack was not called")
+	}
+	for len(expected) < int(packetCount) {
+		send()
+	}
+
+	assert.Equal(t, expected, <-received)
 }
 
 // Assert that CreateOffer returns an error for a RTPSender with no codecs
@@ -1865,16 +1936,10 @@ func TestPeerConnection_RIDSetRTX(t *testing.T) { //nolint:cyclop
 			ir := &interceptor.Registry{}
 			require.NoError(t, ConfigureNack(mediaEngine, ir))
 			ir.Add(&mock_interceptor.Factory{NewInterceptorFn: func(string) (interceptor.Interceptor, error) {
-				return &mock_interceptor.Interceptor{BindRemoteStreamFn: func(info *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
-					return interceptor.RTPReaderFunc(func(b []byte, attributes interceptor.Attributes) (int, interceptor.Attributes, error) {
-						// Interceptors may supply their own buffer to the underlying reader.
-						scratch := make([]byte, len(b))
-						n, attributes, readErr := reader.Read(scratch, attributes)
-						if readErr != nil {
-							return n, attributes, readErr
-						}
+				return &mock_interceptor.Interceptor{BindRemoteStreamFn: func(info *interceptor.StreamInfo, next interceptor.RTPProcessor) interceptor.RTPProcessor {
+					return interceptor.RTPProcessorFunc(func(b []byte, attributes interceptor.Attributes) error {
 						var header rtp.Header
-						_, readErr = header.Unmarshal(scratch[:n])
+						_, readErr := header.Unmarshal(b)
 						assert.NoError(t, readErr)
 						assert.Equal(t, info.SSRC, header.SSRC)
 						if attributes == nil {
@@ -1882,7 +1947,8 @@ func TestPeerConnection_RIDSetRTX(t *testing.T) { //nolint:cyclop
 						}
 						attributes.Set("interceptor_ssrc", header.SSRC)
 
-						return copy(b, scratch[:n]), attributes, readErr
+						// Interceptors may forward a packet in their own buffer.
+						return next.Process(slices.Clone(b), attributes)
 					})
 				}}, nil
 			}})
@@ -2827,9 +2893,12 @@ func TestPeerConnection_Simulcast_Probe_PacketLoss(t *testing.T) { //nolint:cycl
 			},
 		}
 
-		// Make sure that packets for Stream received before MID/RID don't get dropped
-		if sequenceNumber > 3 {
+		// MID and RID can arrive in different packets. Keep every packet
+		// buffered for the track, including the ones before either ID.
+		switch sequenceNumber {
+		case 4:
 			assert.NoError(t, pkt.SetExtension(midID, []byte("0")))
+		case 5:
 			assert.NoError(t, pkt.SetExtension(ridID, []byte(vp8WriterA.RID())))
 		}
 

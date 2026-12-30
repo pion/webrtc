@@ -19,7 +19,7 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
-	"github.com/pion/srtp/v3"
+	"github.com/pion/srtp/v4"
 )
 
 // trackStreams maintains a mapping of RTP/RTCP streams to a specific track
@@ -639,7 +639,6 @@ func (r *RTPReceiver) receiveForRid(
 	params RTPParameters,
 	streamInfo *interceptor.StreamInfo,
 	streams *streamsForSSRCResult,
-	peekedPackets []*peekedPacket,
 ) (*TrackRemote, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -657,7 +656,6 @@ func (r *RTPReceiver) receiveForRid(
 		r.tracks[i].track.codec = params.Codecs[0]
 		r.tracks[i].track.params = params
 		r.tracks[i].track.ssrc = SSRC(streamInfo.SSRC)
-		r.tracks[i].track.peekedPackets = peekedPackets
 		r.tracks[i].track.mu.Unlock()
 
 		r.tracks[i].streamInfo = streamInfo
