@@ -15,7 +15,7 @@ require (
 	github.com/pion/rtp v1.10.6
 	github.com/pion/sctp v1.12.4
 	github.com/pion/sdp/v3 v3.0.20
-	github.com/pion/srtp/v4 v4.0.0-rc.2
+	github.com/pion/srtp/v4 v4.0.0-rc.3
 	github.com/pion/stun/v5 v5.0.0-rc.4
 	github.com/pion/transport/v5 v5.1.7
 	github.com/pion/turn/v6 v6.0.0-rc.2
