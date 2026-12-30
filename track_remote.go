@@ -20,7 +20,8 @@ import (
 
 // TrackRemote represents a single inbound source of media.
 type TrackRemote struct {
-	mu sync.RWMutex
+	mu     sync.RWMutex
+	readMu sync.Mutex
 
 	id       string
 	streamID string
