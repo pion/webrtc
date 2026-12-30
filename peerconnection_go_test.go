@@ -2553,6 +2553,24 @@ a=rtpmap:111 opus/48000/2
 		return parsed
 	}
 
+	const audioMID1 = audio + "a=mid:1\n"
+	for _, tc := range []struct {
+		name  string
+		media string
+	}{
+		{"text then audio", text + audioMID1},
+		{"audio then text", audioMID1 + text},
+		{"text twice", text + text},
+	} {
+		t.Run("duplicate MID/"+tc.name, func(t *testing.T) {
+			pc := newPC(t)
+			offer := SessionDescription{Type: SDPTypeOffer, SDP: session + "1\n" + tc.media}
+			require.ErrorIs(t, pc.SetRemoteDescription(offer), errPeerConnRemoteDescriptionDuplicateMid)
+			require.Equal(t, SignalingStateStable, pc.SignalingState())
+			require.Nil(t, pc.RemoteDescription())
+		})
+	}
+
 	t.Run("text only", func(t *testing.T) {
 		pc := newPC(t)
 		result := answer(t, pc, "1\n"+text)
