@@ -305,17 +305,16 @@ func (r *RTPSender) ReplaceTrack(track TrackLocal) error { //nolint:cyclop
 	return nil
 }
 
-// Keep queued primary feedback even if the answer declines RTX.
-func (r *RTPSender) prepareStream(encoding *trackEncoding, ssrc, rtx SSRC) *trackStreamFuture {
+// prepareStream returns any SRTCP cleanup to run after releasing the sender lock.
+func (r *RTPSender) prepareStream(encoding *trackEncoding, ssrc, rtx SSRC) func() {
 	previous := encoding.srtpStream
 	if previous != nil && previous.ssrc == ssrc {
 		if previous.rtxSSRC == rtx {
 			return nil
 		}
 		if rtx == 0 {
-			previous.disableRTX()
-
-			return nil
+			// Keep the primary stream and its queued feedback.
+			return previous.disableRTX()
 		}
 	}
 
@@ -331,7 +330,11 @@ func (r *RTPSender) prepareStream(encoding *trackEncoding, ssrc, rtx SSRC) *trac
 		r.transport.queueRTCPAlias(encoding.srtpStream)
 	}
 
-	return previous
+	if previous == nil {
+		return nil
+	}
+
+	return func() { _ = previous.Close() }
 }
 
 func (r *RTPSender) reserveRTCPAliases() {
@@ -348,31 +351,32 @@ func (r *RTPSender) reserveRTCPAliases() {
 	}
 }
 
-func (r *RTPSender) prepareSendStreams(parameters RTPSendParameters) ([]*trackStreamFuture, error) {
-	var unused []*trackStreamFuture
+func (r *RTPSender) prepareSendStreams(parameters RTPSendParameters) ([]func(), error) {
+	var cleanup []func()
 	hasRTX := false
 	for idx, trackEncoding := range r.trackEncodings {
 		encoding := parameters.Encodings[idx]
-		if old := r.prepareStream(trackEncoding, encoding.SSRC, encoding.RTX.SSRC); old != nil {
-			unused = append(unused, old)
+		if release := r.prepareStream(trackEncoding, encoding.SSRC, encoding.RTX.SSRC); release != nil {
+			cleanup = append(cleanup, release)
 		}
 		hasRTX = hasRTX || encoding.RTX.SSRC != 0
 	}
 	if hasRTX {
-		return unused, r.transport.wantSRTP()
+		return cleanup, r.transport.wantSRTP()
 	}
 
-	return unused, nil
+	return cleanup, nil
 }
 
 // Send sets the parameters controlling the sending of media.
 func (r *RTPSender) Send(parameters RTPSendParameters) error {
 	r.mu.Lock()
-	var unused []*trackStreamFuture
+	var cleanup []func()
 	defer func() {
 		r.mu.Unlock()
-		for _, stream := range unused {
-			_ = stream.Close()
+		// Both Close and RemoveAlias can wait for a BufferFactory calling GetParameters.
+		for _, release := range cleanup {
+			release()
 		}
 	}()
 
@@ -386,7 +390,7 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 		return errRTPSenderStopped
 	}
 
-	unused, err := r.prepareSendStreams(parameters)
+	cleanup, err := r.prepareSendStreams(parameters)
 	if err != nil {
 		return err
 	}

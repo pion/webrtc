@@ -84,7 +84,7 @@ func (s *trackStreamFuture) init(returnWhenNoSRTP bool) error { //nolint:cyclop
 
 func (s *trackStreamFuture) open() error {
 	s.mu.Lock()
-	closed := s.closed
+	closed, rtx := s.closed, s.rtxSSRC
 	s.mu.Unlock()
 	if closed {
 		return io.ErrClosedPipe
@@ -109,7 +109,7 @@ func (s *trackStreamFuture) open() error {
 	}
 
 	// OpenReadStream can call BufferFactory, which may remove this sender.
-	rtcpReadStream, err := s.openRTCPReadStream(srtcpSession)
+	rtcpReadStream, err := s.openRTCPReadStream(srtcpSession, rtx)
 	if err != nil {
 		return err
 	}
@@ -123,16 +123,18 @@ func (s *trackStreamFuture) open() error {
 	}
 	s.rtcpReadStream.Store(rtcpReadStream)
 	s.rtpWriteStream.Store(rtpWriteStream)
+	declinedRTX := rtx != 0 && s.rtxSSRC == 0
 	s.mu.Unlock()
+
+	// The answer may have declined RTX while OpenReadStream was running.
+	if declinedRTX {
+		rtcpReadStream.RemoveAlias(uint32(rtx))
+	}
 
 	return nil
 }
 
-func (s *trackStreamFuture) openRTCPReadStream(session *srtp.SessionSRTCP) (*srtp.ReadStreamSRTCP, error) {
-	s.mu.Lock()
-	rtx := s.rtxSSRC
-	s.mu.Unlock()
-
+func (s *trackStreamFuture) openRTCPReadStream(session *srtp.SessionSRTCP, rtx SSRC) (*srtp.ReadStreamSRTCP, error) {
 	primary := uint32(s.ssrc)
 	if rtx == 0 {
 		return session.OpenReadStream(primary)
@@ -152,11 +154,18 @@ func (s *trackStreamFuture) openRTCPReadStream(session *srtp.SessionSRTCP) (*srt
 	return stream, primaryErr
 }
 
-func (s *trackStreamFuture) disableRTX() {
+func (s *trackStreamFuture) disableRTX() func() {
 	s.mu.Lock()
+	rtx := s.rtxSSRC
 	s.rtxSSRC = 0
+	stream := s.rtcpReadStream.Load()
 	s.mu.Unlock()
 	s.transport.removePendingRTCPAlias(s)
+	if stream == nil {
+		return nil
+	}
+
+	return func() { stream.RemoveAlias(uint32(rtx)) }
 }
 
 func (s *trackStreamFuture) Close() error {
