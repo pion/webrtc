@@ -1938,6 +1938,10 @@ func setRTPTransceiverCurrentDirection(
 		var transceiver *RTPTransceiver
 		transceiver, currentTransceivers = findByMid(midValue, currentTransceivers)
 
+		// Unsupported media is rejected without creating a transceiver.
+		if transceiver == nil && isRejectedMediaSection(media) {
+			continue
+		}
 		if transceiver == nil {
 			return fmt.Errorf("%w: %q", errPeerConnTranscieverMidNil, midValue)
 		}
@@ -1945,7 +1949,7 @@ func setRTPTransceiverCurrentDirection(
 		_, _, hasCryptex := mediaSectionCryptexState(media, bundleTagMedia, bundleMids)
 		transceiver.setRTPHeaderEncryptionNegotiated(sessionLevelCryptex || hasCryptex)
 
-		if _, bundleOnly := media.Attribute("bundle-only"); media.MediaName.Port.Value == 0 && !bundleOnly {
+		if isRejectedMediaSection(media) {
 			transceiver.setCurrentDirection(RTPTransceiverDirectionInactive)
 
 			continue
@@ -3545,12 +3549,16 @@ func (pc *PeerConnection) generateMatchedSDP(
 			continue
 		}
 
-		kind := NewRTPCodecType(media.MediaName.Media)
-		if kind == 0 {
+		transceiver, localTransceivers = findByMid(midValue, localTransceivers)
+		if NewRTPCodecType(media.MediaName.Media) == 0 {
+			// Preserve the m-line and consume any old transceiver with this MID
+			// so it isn't appended again on a re-offer.
+			// https://www.rfc-editor.org/rfc/rfc3264.html#section-6
+			mediaSections = append(mediaSections, mediaSection{id: midValue, unsupported: media})
+
 			continue
 		}
 
-		transceiver, localTransceivers = findByMid(midValue, localTransceivers)
 		if transceiver == nil {
 			return nil, fmt.Errorf("%w: %q", errPeerConnTranscieverMidNil, midValue)
 		}
@@ -3599,7 +3607,7 @@ func (pc *PeerConnection) generateMatchedSDP(
 				localSctpInit = pc.sctpTransport.GetSctpInit()
 			}
 			mediaSections = append(mediaSections, mediaSection{
-				id:       strconv.Itoa(len(mediaSections)),
+				id:       strconv.Itoa(max(len(mediaSections), pc.greaterMid+1)),
 				data:     true,
 				sctpInit: localSctpInit,
 			})
