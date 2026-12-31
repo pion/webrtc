@@ -108,6 +108,8 @@ type PeerConnection struct {
 	finalStats            StatsReport
 
 	simulcastExtensions atomic.Pointer[simulcastExtensionIDs]
+
+	trace *PeerConnectionTrace
 }
 
 // NewPeerConnection creates a PeerConnection with the default codecs and interceptors.
@@ -127,6 +129,11 @@ func NewPeerConnection(configuration Configuration) (*PeerConnection, error) {
 // set the set of codecs and interceptors explicitly by using
 // [WithMediaEngine] and [WithInterceptorRegistry] when calling [NewAPI].
 func (api *API) NewPeerConnection(configuration Configuration) (*PeerConnection, error) {
+	return api.newPeerConnection(configuration, nil)
+}
+
+//nolint:cyclop
+func (api *API) newPeerConnection(configuration Configuration, trace *PeerConnectionTrace) (*PeerConnection, error) {
 	// https://w3c.github.io/webrtc-pc/#constructor (Step #2)
 	// Some variables defined explicitly despite their implicit zero values to
 	// allow better readability to understand what is happening.
@@ -153,8 +160,9 @@ func (api *API) NewPeerConnection(configuration Configuration) (*PeerConnection,
 		greaterMid:                              -1,
 		signalingState:                          SignalingStateStable,
 
-		api: api,
-		log: api.settingEngine.LoggerFactory.NewLogger("pc"),
+		api:   api,
+		log:   api.settingEngine.LoggerFactory.NewLogger("pc"),
+		trace: trace,
 	}
 	pc.onDataChannelHandler = pc.defaultOnDataChannelHandler
 	pc.ops = newOperations(pc.updateNegotiationNeededFlagOnEmptyChain, pc.onNegotiationNeeded)
@@ -181,6 +189,9 @@ func (api *API) NewPeerConnection(configuration Configuration) (*PeerConnection,
 
 	if err = pc.initConfiguration(configuration); err != nil {
 		return nil, err
+	}
+	if pc.trace != nil && pc.trace.OnCreate != nil {
+		pc.trace.OnCreate(configuration)
 	}
 
 	pc.iceGatherer, err = pc.createICEGatherer()
@@ -210,6 +221,9 @@ func (api *API) NewPeerConnection(configuration Configuration) (*PeerConnection,
 		pc.mu.RLock()
 		handler := pc.onDataChannelHandler
 		pc.mu.RUnlock()
+		if pc.trace != nil && pc.trace.OnDataChannel != nil {
+			pc.trace.OnDataChannel(d)
+		}
 		if handler != nil {
 			handler(d)
 		}
@@ -308,6 +322,9 @@ func (pc *PeerConnection) onSignalingStateChange(newState SignalingState) {
 	pc.mu.RUnlock()
 
 	pc.log.Infof("signaling state changed to %s", newState)
+	if pc.trace != nil && pc.trace.OnSignalingStateChange != nil {
+		pc.trace.OnSignalingStateChange(newState)
+	}
 	if handler != nil {
 		go handler(newState)
 	}
@@ -397,6 +414,9 @@ func (pc *PeerConnection) negotiationNeededOp() {
 	pc.isNegotiationNeeded.Store(true)
 
 	// 4.7.3.2.7 Fire an event named negotiationneeded at connection.
+	if pc.trace != nil && pc.trace.OnNegotiationNeeded != nil {
+		pc.trace.OnNegotiationNeeded()
+	}
 	if handler, ok := pc.onNegotiationNeededHandler.Load().(func()); ok && handler != nil {
 		handler()
 	}
@@ -540,6 +560,9 @@ func (pc *PeerConnection) onTrack(t *TrackRemote, r *RTPReceiver) {
 
 	pc.log.Debugf("got new track: %+v", t)
 	if t != nil {
+		if pc.trace != nil && pc.trace.OnTrack != nil {
+			pc.trace.OnTrack(t, r)
+		}
 		if handler != nil {
 			go handler(t, r)
 		} else {
@@ -560,6 +583,9 @@ func (pc *PeerConnection) onICEConnectionStateChange(cs ICEConnectionState) {
 	}
 	pc.iceConnectionState.Store(cs)
 	pc.log.Infof("ICE connection state changed: %s", cs)
+	if pc.trace != nil && pc.trace.OnICEConnectionStateChange != nil {
+		pc.trace.OnICEConnectionStateChange(cs)
+	}
 	if handler, ok := pc.onICEConnectionStateChangeHandler.Load().(func(ICEConnectionState)); ok && handler != nil {
 		handler(cs)
 	}
@@ -574,6 +600,9 @@ func (pc *PeerConnection) OnConnectionStateChange(f func(PeerConnectionState)) {
 func (pc *PeerConnection) onConnectionStateChange(cs PeerConnectionState) {
 	pc.connectionState.Store(cs)
 	pc.log.Infof("peer connection state changed: %s", cs)
+	if pc.trace != nil && pc.trace.OnConnectionStateChange != nil {
+		pc.trace.OnConnectionStateChange(cs)
+	}
 	if handler, ok := pc.onConnectionStateChangeHandler.Load().(func(PeerConnectionState)); ok && handler != nil {
 		go handler(cs)
 	}
@@ -581,7 +610,14 @@ func (pc *PeerConnection) onConnectionStateChange(cs PeerConnectionState) {
 
 // SetConfiguration updates the configuration of this PeerConnection object.
 // https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-setconfiguration
-func (pc *PeerConnection) SetConfiguration(configuration Configuration) error { //nolint:cyclop
+func (pc *PeerConnection) SetConfiguration(configuration Configuration) (err error) { //nolint:cyclop
+	if pc.trace != nil && pc.trace.OnSetConfiguration != nil {
+		defer func() {
+			if err == nil {
+				pc.trace.OnSetConfiguration(configuration)
+			}
+		}()
+	}
 	// https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-setconfiguration (step #2)
 	if pc.isClosed.Load() {
 		return &rtcerr.InvalidStateError{Err: ErrConnectionClosed}
@@ -738,7 +774,19 @@ func (pc *PeerConnection) nextDTLSCertificate() (*Certificate, error) {
 // https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-createoffer
 //
 //nolint:cyclop
-func (pc *PeerConnection) CreateOffer(options *OfferOptions) (SessionDescription, error) {
+func (pc *PeerConnection) CreateOffer(options *OfferOptions) (offer SessionDescription, err error) {
+	if pc.trace != nil {
+		if pc.trace.OnCreateOffer != nil {
+			pc.trace.OnCreateOffer(options)
+		}
+		defer func() {
+			if err != nil && pc.trace.OnCreateOfferFailure != nil {
+				pc.trace.OnCreateOfferFailure(err)
+			} else if err == nil && pc.trace.OnCreateOfferSuccess != nil {
+				pc.trace.OnCreateOfferSuccess(&offer)
+			}
+		}()
+	}
 	useIdentity := pc.idpLoginURL != nil
 	switch {
 	case useIdentity:
@@ -749,16 +797,12 @@ func (pc *PeerConnection) CreateOffer(options *OfferOptions) (SessionDescription
 
 	// DTLS restart offers also restart ICE.
 	if options != nil && (options.ICERestart || options.DTLSRestart) && pc.iceGatherer.getAgent() != nil {
-		if err := pc.iceTransport.restart(); err != nil {
+		if err = pc.iceTransport.restart(); err != nil {
 			return SessionDescription{}, err
 		}
 	}
 
-	var (
-		descr *sdp.SessionDescription
-		offer SessionDescription
-		err   error
-	)
+	var descr *sdp.SessionDescription
 
 	// This may be necessary to recompute if, for example, createOffer was called when only an
 	// audio RTCRtpTransceiver was added to connection, but while performing the in-parallel
@@ -885,7 +929,7 @@ func (pc *PeerConnection) CreateOffer(options *OfferOptions) (SessionDescription
 }
 
 func (pc *PeerConnection) createICEGatherer() (*ICEGatherer, error) {
-	g, err := pc.api.NewICEGatherer(ICEGatherOptions{
+	gatherer, err := pc.api.NewICEGatherer(ICEGatherOptions{
 		ICEServers:           pc.configuration.getICEServers(),
 		ICEGatherPolicy:      pc.configuration.ICETransportPolicy,
 		ICECandidatePoolSize: pc.configuration.ICECandidatePoolSize,
@@ -893,8 +937,22 @@ func (pc *PeerConnection) createICEGatherer() (*ICEGatherer, error) {
 	if err != nil {
 		return nil, err
 	}
+	if pc.trace != nil && pc.trace.OnICECandidate != nil {
+		gatherer.internalOnLocalCandidateHandler.Store(pc.trace.OnICECandidate)
+	}
+	if pc.trace != nil && pc.trace.OnICEGatheringStateChange != nil {
+		gatherer.internalOnStateChangeHandler.Store(func(state ICEGathererState) {
+			switch state {
+			case ICEGathererStateGathering:
+				pc.trace.OnICEGatheringStateChange(ICEGatheringStateGathering)
+			case ICEGathererStateComplete:
+				pc.trace.OnICEGatheringStateChange(ICEGatheringStateComplete)
+			default:
+			}
+		})
+	}
 
-	return g, nil
+	return gatherer, nil
 }
 
 // Update the PeerConnectionState given the state of relevant transports
@@ -982,7 +1040,19 @@ func (pc *PeerConnection) createICETransport() *ICETransport {
 // CreateAnswer starts the PeerConnection and generates the localDescription.
 //
 //nolint:cyclop
-func (pc *PeerConnection) CreateAnswer(options *AnswerOptions) (SessionDescription, error) {
+func (pc *PeerConnection) CreateAnswer(options *AnswerOptions) (answer SessionDescription, err error) {
+	if pc.trace != nil {
+		if pc.trace.OnCreateAnswer != nil {
+			pc.trace.OnCreateAnswer(options)
+		}
+		defer func() {
+			if err != nil && pc.trace.OnCreateAnswerFailure != nil {
+				pc.trace.OnCreateAnswerFailure(err)
+			} else if err == nil && pc.trace.OnCreateAnswerSuccess != nil {
+				pc.trace.OnCreateAnswerSuccess(&answer)
+			}
+		}()
+	}
 	useIdentity := pc.idpLoginURL != nil
 	remoteDesc := pc.RemoteDescription()
 	switch {
@@ -1228,10 +1298,22 @@ func (pc *PeerConnection) setDescription(sd *SessionDescription, op stateChangeO
 	return err
 }
 
-// SetLocalDescription sets the SessionDescription of the local peer
+// SetLocalDescription sets the SessionDescription of the local peer.
 //
 //nolint:cyclop
-func (pc *PeerConnection) SetLocalDescription(desc SessionDescription) error {
+func (pc *PeerConnection) SetLocalDescription(desc SessionDescription) (err error) {
+	if pc.trace != nil {
+		if pc.trace.OnSetLocalDescription != nil {
+			pc.trace.OnSetLocalDescription(&desc)
+		}
+		defer func() {
+			if err != nil && pc.trace.OnSetLocalDescriptionFailure != nil {
+				pc.trace.OnSetLocalDescriptionFailure(err)
+			} else if err == nil && pc.trace.OnSetLocalDescriptionSuccess != nil {
+				pc.trace.OnSetLocalDescriptionSuccess(pc.LocalDescription())
+			}
+		}()
+	}
 	if pc.isClosed.Load() {
 		return &rtcerr.InvalidStateError{Err: ErrConnectionClosed}
 	}
@@ -1410,10 +1492,22 @@ func (pc *PeerConnection) validateRemoteDescription(desc *SessionDescription) er
 	return nil
 }
 
-// SetRemoteDescription sets the SessionDescription of the remote peer
+// SetRemoteDescription sets the SessionDescription of the remote peer.
 //
 //nolint:cyclop
-func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
+func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) (err error) {
+	if pc.trace != nil {
+		if pc.trace.OnSetRemoteDescription != nil {
+			pc.trace.OnSetRemoteDescription(&desc)
+		}
+		defer func() {
+			if err != nil && pc.trace.OnSetRemoteDescriptionFailure != nil {
+				pc.trace.OnSetRemoteDescriptionFailure(err)
+			} else if err == nil && pc.trace.OnSetRemoteDescriptionSuccess != nil {
+				pc.trace.OnSetRemoteDescriptionSuccess()
+			}
+		}()
+	}
 	if pc.isClosed.Load() {
 		return &rtcerr.InvalidStateError{Err: ErrConnectionClosed}
 	}
@@ -1428,7 +1522,7 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 	}
 	desc.parsed = parsed
 
-	if err := pc.validateRemoteDescription(&desc); err != nil {
+	if err = pc.validateRemoteDescription(&desc); err != nil {
 		return err
 	}
 
@@ -2574,7 +2668,19 @@ func (pc *PeerConnection) remoteDescriptionWithChange() (*SessionDescription, <-
 
 // AddICECandidate accepts an ICE candidate string and adds it
 // to the existing set of candidates.
-func (pc *PeerConnection) AddICECandidate(candidate ICECandidateInit) error { //nolint:cyclop
+func (pc *PeerConnection) AddICECandidate(candidate ICECandidateInit) (err error) { //nolint:cyclop
+	if pc.trace != nil {
+		if pc.trace.OnAddICECandidate != nil {
+			pc.trace.OnAddICECandidate(candidate)
+		}
+		defer func() {
+			if err != nil && pc.trace.OnAddICECandidateFailure != nil {
+				pc.trace.OnAddICECandidateFailure(err)
+			} else if err == nil && pc.trace.OnAddICECandidateSuccess != nil {
+				pc.trace.OnAddICECandidateSuccess()
+			}
+		}()
+	}
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 
@@ -2720,7 +2826,14 @@ func (pc *PeerConnection) GetTransceivers() []*RTPTransceiver {
 // AddTrack adds a Track to the PeerConnection.
 //
 //nolint:cyclop
-func (pc *PeerConnection) AddTrack(track TrackLocal) (*RTPSender, error) {
+func (pc *PeerConnection) AddTrack(track TrackLocal) (sender *RTPSender, err error) {
+	if pc.trace != nil && pc.trace.OnAddTrack != nil {
+		defer func() {
+			if err == nil {
+				pc.trace.OnAddTrack(track)
+			}
+		}()
+	}
 	if pc.isClosed.Load() {
 		return nil, &rtcerr.InvalidStateError{Err: ErrConnectionClosed}
 	}
@@ -2739,7 +2852,7 @@ func (pc *PeerConnection) AddTrack(track TrackLocal) (*RTPSender, error) {
 			continue
 		}
 
-		sender, err := pc.api.NewRTPSender(track, pc.dtlsTransport)
+		sender, err = pc.api.NewRTPSender(track, pc.dtlsTransport)
 		if err == nil {
 			err = transceiver.SetSender(sender, track)
 			if err != nil {
@@ -2880,6 +2993,9 @@ func (pc *PeerConnection) AddTransceiverFromKind(
 	pc.mu.Lock()
 	pc.addRTPTransceiver(t)
 	pc.mu.Unlock()
+	if pc.trace != nil && pc.trace.OnAddTransceiver != nil {
+		pc.trace.OnAddTransceiver(kind, nil, init...)
+	}
 
 	return t, nil
 }
@@ -2905,6 +3021,9 @@ func (pc *PeerConnection) AddTransceiverFromTrack(
 		pc.mu.Lock()
 		pc.addRTPTransceiver(t)
 		pc.mu.Unlock()
+		if pc.trace != nil && pc.trace.OnAddTransceiver != nil {
+			pc.trace.OnAddTransceiver(track.Kind(), track, init...)
+		}
 	}
 
 	return
@@ -2982,6 +3101,10 @@ func (pc *PeerConnection) CreateDataChannel(label string, options *DataChannelIn
 	pc.mu.Lock()
 	pc.onNegotiationNeeded()
 	pc.mu.Unlock()
+
+	if pc.trace != nil && pc.trace.OnCreateDataChannel != nil {
+		pc.trace.OnCreateDataChannel(dataChannel)
+	}
 
 	return dataChannel, nil
 }
@@ -3090,6 +3213,10 @@ func (pc *PeerConnection) close(shouldGracefullyClose bool) error { //nolint:cyc
 
 	if isAlreadyClosingOrClosed {
 		return errors.Join(doGracefulCloseOps()...)
+	}
+
+	if pc.trace != nil && pc.trace.OnClose != nil {
+		pc.trace.OnClose()
 	}
 
 	// https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-close (step #3)
