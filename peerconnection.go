@@ -1282,6 +1282,15 @@ func (pc *PeerConnection) SetLocalDescription(desc SessionDescription) error {
 
 	currentTransceivers := append([]*RTPTransceiver{}, pc.GetTransceivers()...)
 
+	if desc.Type == SDPTypeOffer && haveLocalDescription {
+		// The peer can report on the offered SSRCs before we get its answer.
+		for _, transceiver := range currentTransceivers {
+			if sender := transceiver.Sender(); sender != nil {
+				sender.reserveRTCPAliases()
+			}
+		}
+	}
+
 	weAnswer := desc.Type == SDPTypeAnswer
 	remoteDesc := pc.RemoteDescription()
 	if weAnswer && remoteDesc != nil {
@@ -2756,14 +2765,13 @@ func (pc *PeerConnection) AddTrack(track TrackLocal) (*RTPSender, error) {
 }
 
 // RemoveTrack removes a Track from the PeerConnection.
-func (pc *PeerConnection) RemoveTrack(sender *RTPSender) (err error) {
+func (pc *PeerConnection) RemoveTrack(sender *RTPSender) error {
 	if pc.isClosed.Load() {
 		return &rtcerr.InvalidStateError{Err: ErrConnectionClosed}
 	}
 
 	var transceiver *RTPTransceiver
-	pc.mu.Lock()
-	defer pc.mu.Unlock()
+	pc.mu.RLock()
 	for _, t := range pc.rtpTransceivers {
 		if t.Sender() == sender {
 			transceiver = t
@@ -2771,16 +2779,27 @@ func (pc *PeerConnection) RemoveTrack(sender *RTPSender) (err error) {
 			break
 		}
 	}
+	pc.mu.RUnlock()
 	if transceiver == nil {
 		return &rtcerr.InvalidAccessError{Err: ErrSenderNotCreatedByConnection}
-	} else if err = sender.Stop(); err == nil {
-		err = transceiver.setSendingTrack(nil)
-		if err == nil {
-			pc.onNegotiationNeeded()
-		}
 	}
 
-	return
+	// Closing a stream can wait for a BufferFactory that calls GetSenders.
+	if err := sender.Stop(); err != nil {
+		return err
+	}
+
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if pc.isClosed.Load() || transceiver.Sender() != sender {
+		return nil
+	}
+	if err := transceiver.setSendingTrack(nil); err != nil {
+		return err
+	}
+	pc.onNegotiationNeeded()
+
+	return nil
 }
 
 //nolint:cyclop
@@ -3088,13 +3107,15 @@ func (pc *PeerConnection) close(shouldGracefullyClose bool) error { //nolint:cyc
 	// https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-close (step #4)
 	pc.mu.Lock()
 	pc.finalStats = finalStats
-	for _, t := range pc.rtpTransceivers {
+	transceivers := slices.Clone(pc.rtpTransceivers)
+	pc.mu.Unlock()
+
+	for _, t := range transceivers {
 		closeErrs = append(closeErrs, t.Stop())
 	}
 	if nonMediaBandwidthProbe, ok := pc.nonMediaBandwidthProbe.Load().(*RTPReceiver); ok {
 		closeErrs = append(closeErrs, nonMediaBandwidthProbe.Stop())
 	}
-	pc.mu.Unlock()
 
 	// https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-close (step #5)
 	pc.sctpTransport.lock.Lock()
