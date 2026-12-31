@@ -112,6 +112,12 @@ func TestICEServer_validate(t *testing.T) {
 	})
 }
 
+func TestICEServer_MarshalJSONOmitsPassword(t *testing.T) {
+	b, err := json.Marshal(ICEServer{URLs: []string{"stun:example.org"}})
+	assert.NoError(t, err)
+	assert.JSONEq(t, `{"urls":["stun:example.org"]}`, string(b))
+}
+
 func TestICEServerZeroValue(t *testing.T) {
 	server := ICEServer{
 		URLs:       []string{"turn:galene.org:1195"},

@@ -181,7 +181,9 @@ func (s ICEServer) MarshalJSON() ([]byte, error) {
 	if s.Credential != nil {
 		m["credential"] = s.Credential
 	}
-	m["credentialType"] = s.CredentialType
+	if s.CredentialType != ICECredentialTypePassword {
+		m["credentialType"] = s.CredentialType
+	}
 
 	return json.Marshal(m)
 }
