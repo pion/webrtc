@@ -16,6 +16,7 @@ import (
 
 	"github.com/pion/interceptor"
 	mock_interceptor "github.com/pion/interceptor/pkg/mock"
+	"github.com/pion/interceptor/pkg/nack"
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
@@ -26,6 +27,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// An application attribute can have the same methods as a NACK completion token.
+type packetAttribute struct{}
+
+func (packetAttribute) Retain()      {}
+func (packetAttribute) Release(bool) {}
 
 // E2E test of the features of Interceptors
 // * Assert an extension can be set on an outbound packet
@@ -41,17 +48,26 @@ func TestPeerConnection_Interceptor(t *testing.T) {
 	createPC := func() *PeerConnection {
 		ir := &interceptor.Registry{}
 		ir.Add(&mock_interceptor.Factory{
+			At: (&nack.ResponderInterceptorFactory{}).Position(),
 			NewInterceptorFn: func(_ string) (interceptor.Interceptor, error) {
 				return &mock_interceptor.Interceptor{
-					BindLocalStreamFn: func(_ *interceptor.StreamInfo, writer interceptor.RTPWriter) interceptor.RTPWriter {
+					BindLocalStreamFn: func(info *interceptor.StreamInfo, writer interceptor.RTPWriter) interceptor.RTPWriter {
+						dropFirst := true
+
 						return interceptor.RTPWriterFunc(
-							func(header *rtp.Header, payload []byte, attributes interceptor.Attributes) (int, error) {
+							func(header *rtp.Header, payload []byte, _ interceptor.Attributes) (int, error) {
+								assert.Equal(t, uint8(97), info.PayloadTypeRetransmission)
+								if dropFirst {
+									dropFirst = false
+
+									return 0, nil
+								}
 								// set extension on outgoing packet
 								header.Extension = true
 								header.ExtensionProfile = 0xBEDE
 								assert.NoError(t, header.SetExtension(2, []byte("foo")))
 
-								return writer.Write(header, payload, attributes)
+								return writer.Write(header, payload, interceptor.Attributes{"app": packetAttribute{}})
 							},
 						)
 					},
@@ -93,6 +109,7 @@ func TestPeerConnection_Interceptor(t *testing.T) {
 		assert.Equal(t, p.Extension, true)
 		assert.Equal(t, "foo", string(p.GetExtension(2)))
 		assert.Equal(t, "value", attributes.Get("attribute"))
+		assert.Nil(t, attributes.Get(AttributeRtxSsrc))
 
 		seenRTPCancel()
 	})
@@ -813,4 +830,13 @@ func testInterceptorNackReply(t *testing.T, negotiateRTX bool) {
 	assert.Equal(t, packet.Timestamp, reply.Timestamp)
 	assert.Equal(t, packet.Payload, reply.Payload)
 	assert.Equal(t, negotiateRTX, attributes.Get(AttributeRtxSsrc) != nil)
+	if negotiateRTX {
+		seq, ok := attributes.Get(AttributeRtxSequenceNumber).(uint16)
+		require.True(t, ok)
+		packet.SequenceNumber++
+		require.NoError(t, sender.WriteRTX(packet))
+		_, manual, readErr := remote.ReadRTP()
+		require.NoError(t, readErr)
+		assert.Equal(t, seq+1, manual.Get(AttributeRtxSequenceNumber))
+	}
 }

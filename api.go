@@ -30,7 +30,7 @@ type API struct {
 // using WithMediaEngine and WithInterceptorRegistry respectively.
 func NewAPI(options ...func(*API)) *API {
 	api := &API{
-		interceptor:   &interceptor.NoOp{},
+		interceptor:   interceptor.NewChain(nil),
 		settingEngine: &SettingEngine{},
 	}
 

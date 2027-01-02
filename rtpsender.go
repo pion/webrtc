@@ -6,10 +6,13 @@
 package webrtc
 
 import (
+	"cmp"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/interceptor"
@@ -17,6 +20,7 @@ import (
 	"github.com/pion/randutil"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
+	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v5/internal/util"
 )
 
@@ -31,6 +35,12 @@ type trackEncoding struct {
 	context *baseTrackLocalContext
 
 	ssrc, ssrcRTX, ssrcFEC SSRC
+
+	rtxWriter    interceptor.RTXWriter
+	rtxSequencer rtp.Sequencer
+	rtxTypes     map[PayloadType]PayloadType
+	rtxRID       atomic.Value // string
+	tr           *RTPTransceiver
 }
 
 // RTPSender allows an application to control how a given Track is encoded and transmitted to a remote peer.
@@ -295,12 +305,9 @@ func (r *RTPSender) ReplaceTrack(track TrackLocal) error { //nolint:cyclop
 		return err
 	}
 
-	// Codec has changed
-	if r.payloadType != codec.PayloadType {
-		context.params.Codecs = []RTPCodecParameters{codec}
-	}
-
+	context.params.Codecs = []RTPCodecParameters{codec}
 	r.trackEncodings[0].track = track
+	r.trackEncodings[0].rtxRID.Store(track.RID())
 
 	return nil
 }
@@ -352,6 +359,11 @@ func (r *RTPSender) reserveRTCPAliases() {
 }
 
 func (r *RTPSender) prepareSendStreams(parameters RTPSendParameters) ([]func(), error) {
+	if len(parameters.Codecs) == 0 {
+		parameters.Codecs = r.api.mediaEngine.getCodecsByKind(r.kind)
+	}
+	types := rtxPayloadTypes(parameters.Codecs, nil)
+
 	var cleanup []func()
 	hasRTX := false
 	for idx, trackEncoding := range r.trackEncodings {
@@ -359,6 +371,7 @@ func (r *RTPSender) prepareSendStreams(parameters RTPSendParameters) ([]func(), 
 		if release := r.prepareStream(trackEncoding, encoding.SSRC, encoding.RTX.SSRC); release != nil {
 			cleanup = append(cleanup, release)
 		}
+		trackEncoding.rtxTypes, trackEncoding.tr = types, r.rtpTransceiver
 		hasRTX = hasRTX || encoding.RTX.SSRC != 0
 	}
 	if hasRTX {
@@ -438,20 +451,19 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
 			encoding.RTX.SSRC,
 			encoding.FEC.SSRC,
 			codec.PayloadType,
-			findRTXPayloadType(codec.PayloadType, rtpParameters.Codecs),
+			trackEncoding.rtxTypes[codec.PayloadType],
 			findFECPayloadType(rtpParameters.Codecs),
 			codec.RTPCodecCapability,
 			parameters.HeaderExtensions,
 		)
 
-		rtpInterceptor := r.api.interceptor.BindLocalStream(
-			&trackEncoding.streamInfo,
-			interceptor.RTPWriterFunc(func(header *rtp.Header, payload []byte, _ interceptor.Attributes) (int, error) {
-				return srtpStream.WriteRTP(header, payload)
-			}),
-		)
-
-		writeStream.interceptor.Store(rtpInterceptor)
+		if encoding.RTX.SSRC != 0 {
+			trackEncoding.rtxSequencer = rtp.NewRandomSequencer()
+			trackEncoding.rtxRID.Store(trackEncoding.track.RID())
+		}
+		media := r.api.interceptor.BindLocalStream(&trackEncoding.streamInfo, trackEncoding)
+		trackEncoding.rtxWriter, _ = media.(interceptor.RTXWriter)
+		writeStream.interceptor.Store(media)
 	}
 
 	close(r.sendCalled)
@@ -490,6 +502,132 @@ func (r *RTPSender) Stop() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// WriteRTX retransmits packet on the first encoding or the one selected by RID.
+// It leaves packet unchanged and shares RTX sequencing with the NACK responder.
+// Discard cached packets when ReplaceTrack changes the codec.
+func (r *RTPSender) WriteRTX(packet *rtp.Packet, rid ...string) error {
+	switch {
+	case packet == nil:
+		return errRTPSenderPacketNil
+	case r.hasStopped():
+		return errRTPSenderStopped
+	case !r.hasSent():
+		return errRTPSenderSendNotCalled
+	case len(rid) > 1:
+		return errRTPSenderMultipleRIDs
+	}
+
+	header := packet.Header
+	writer, err := r.prepareRTX(&header, rid)
+	if err != nil {
+		return err
+	}
+	header.PaddingSize = cmp.Or(header.PaddingSize, packet.PaddingSize)
+	_, err = writer.WriteRTX(&header, packet.Payload, nil)
+	if errors.Is(err, interceptor.ErrNoRTXPayloadType) {
+		return errRTXNotNegotiated
+	}
+
+	return err
+}
+
+// Apply the subscriber's media binding before the chain encodes the retransmission.
+func (r *RTPSender) prepareRTX(header *rtp.Header, rid []string) (interceptor.RTXWriter, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	for _, encoding := range r.trackEncodings {
+		if encoding.track == nil {
+			return nil, errRTPSenderTrackRemoved
+		}
+		if len(rid) == 1 && encoding.track.RID() != rid[0] {
+			continue
+		}
+		if encoding.ssrcRTX == 0 || encoding.rtxWriter == nil {
+			return nil, errRTXNotNegotiated
+		}
+		header.PayloadType = uint8(encoding.context.params.Codecs[0].PayloadType)
+		header.SSRC = uint32(encoding.ssrc)
+
+		return encoding.rtxWriter, nil
+	}
+
+	return nil, fmt.Errorf("%w: %s", errRTPSenderNoTrackForRID, rid[0])
+}
+
+func (e *trackEncoding) rtxPayloadType(primary PayloadType) (PayloadType, bool) {
+	if e.tr != nil {
+		if remote := e.tr.remotePayloadTypes.Load(); remote != nil {
+			return remote.rtx[primary], remote.accepts(primary)
+		}
+	}
+
+	return e.rtxTypes[primary], true
+}
+
+func (e *trackEncoding) Write(header *rtp.Header, payload []byte, _ interceptor.Attributes) (int, error) {
+	return e.srtpStream.WriteRTP(header, payload)
+}
+
+func (e *trackEncoding) EncodeRTX(header *rtp.Header, payload []byte) ([]byte, error) {
+	pt, negotiated := e.rtxPayloadType(PayloadType(header.PayloadType))
+	if !negotiated || e.streamInfo.SSRCRetransmission == 0 {
+		return nil, errRTXNotNegotiated
+	}
+	if pt == 0 {
+		return nil, interceptor.ErrNoRTXPayloadType
+	}
+	// Legacy packets carry padding in the payload instead of PaddingSize.
+	if header.Padding && header.PaddingSize == 0 {
+		if len(payload) == 0 || payload[len(payload)-1] == 0 || int(payload[len(payload)-1]) > len(payload) {
+			return nil, errRTPSenderInvalidPadding
+		}
+		payload = payload[:len(payload)-int(payload[len(payload)-1])]
+	}
+	header.Padding, header.PaddingSize = false, 0
+	if err := e.setRTXExtensions(header); err != nil {
+		return nil, err
+	}
+
+	rtx := make([]byte, 2+len(payload))
+	binary.BigEndian.PutUint16(rtx, header.SequenceNumber)
+	copy(rtx[2:], payload)
+	header.SSRC, header.PayloadType = e.streamInfo.SSRCRetransmission, uint8(pt)
+	header.SequenceNumber = e.rtxSequencer.NextSequenceNumber()
+
+	return rtx, nil
+}
+
+func (e *trackEncoding) setRTXExtensions(header *rtp.Header) error {
+	rid, _ := e.rtxRID.Load().(string)
+	for _, ext := range e.streamInfo.RTPHeaderExtensions {
+		id := uint8(ext.ID) //nolint:gosec // G115
+		var err error
+		switch {
+		case ext.URI == sdp.SDESRTPStreamIDURI && header.GetExtension(id) != nil:
+			err = header.DelExtension(id)
+		case ext.URI == sdp.SDESRepairRTPStreamIDURI && rid != "":
+			err = setRTXExtension(header, id, rid)
+		case ext.URI == sdp.SDESMidURI && e.tr != nil && e.tr.Mid() != "":
+			err = setRTXExtension(header, id, e.tr.Mid())
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func setRTXExtension(header *rtp.Header, id uint8, value string) error {
+	// SetExtension chooses the initial profile by length alone.
+	if id > 14 || len(value) > 16 {
+		header.Extension, header.ExtensionProfile = true, rtp.ExtensionProfileTwoByte
+	}
+
+	return header.SetExtension(id, []byte(value))
 }
 
 // Read reads incoming RTCP for this RTPSender.

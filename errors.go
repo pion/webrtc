@@ -285,6 +285,10 @@ var (
 	errRTPSenderBaseEncodingMismatch = errors.New("Sender cannot add encoding as provided track does not match base track")
 	errRTPSenderRIDCollision         = errors.New("Sender cannot encoding due to RID collision")
 	errRTPSenderNoTrackForRID        = errors.New("Sender does not have track for RID")
+	errRTPSenderMultipleRIDs         = errors.New("WriteRTX accepts at most one RID")
+	errRTPSenderPacketNil            = errors.New("RTP packet must not be nil")
+	errRTPSenderInvalidPadding       = errors.New("invalid RTP padding")
+	errRTXNotNegotiated              = errors.New("RTX is not negotiated for this encoding")
 
 	errRTPTransceiverCannotChangeMid        = errors.New("cannot change transceiver mid")
 	errRTPTransceiverSetSendingInvalidState = errors.New("invalid state change in RTPTransceiver.setSending")
