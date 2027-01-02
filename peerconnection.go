@@ -1996,7 +1996,7 @@ func runIfNewReceiver(
 	incomingTrack trackDetails,
 	transceivers []*RTPTransceiver,
 	callbackFunc func(incomingTrack trackDetails, receiver *RTPReceiver),
-) {
+) bool {
 	for _, t := range transceivers {
 		if t.Mid() != incomingTrack.mid {
 			continue
@@ -2012,8 +2012,10 @@ func runIfNewReceiver(
 
 		callbackFunc(incomingTrack, receiver)
 
-		return
+		return true
 	}
+
+	return false
 }
 
 func (pc *PeerConnection) incomingTrackDetails(remoteDesc *SessionDescription) []trackDetails {
@@ -2183,24 +2185,7 @@ func (pc *PeerConnection) handleUndeclaredSSRC(
 	ssrc SSRC,
 	mediaSection *sdp.MediaDescription,
 ) (handled bool, err error) {
-	streamID := ""
-	id := ""
-	hasRidAttribute := false
-	hasSSRCAttribute := false
-
-	for _, a := range mediaSection.Attributes {
-		switch a.Key {
-		case sdp.AttrKeyMsid:
-			if split := strings.Split(a.Value, " "); len(split) == 2 {
-				streamID = split[0]
-				id = split[1]
-			}
-		case sdp.AttrKeySSRC:
-			hasSSRCAttribute = true
-		case sdpAttributeRid:
-			hasRidAttribute = true
-		}
-	}
+	streamID, id, hasRidAttribute, hasSSRCAttribute := mediaSectionStreamInfo(mediaSection)
 
 	if hasRidAttribute {
 		return false, nil
@@ -2209,6 +2194,7 @@ func (pc *PeerConnection) handleUndeclaredSSRC(
 	}
 
 	incoming := trackDetails{
+		mid:      getMidValue(mediaSection),
 		ssrcs:    []SSRC{ssrc},
 		kind:     RTPCodecTypeVideo,
 		streamID: streamID,
@@ -2216,6 +2202,13 @@ func (pc *PeerConnection) handleUndeclaredSSRC(
 	}
 	if mediaSection.MediaName.Media == RTPCodecTypeAudio.String() {
 		incoming.kind = RTPCodecTypeAudio
+	}
+
+	if runIfNewReceiver(incoming, pc.GetTransceivers(), func(incoming trackDetails, receiver *RTPReceiver) {
+		pc.configureReceiver(incoming, receiver)
+		pc.startReceiver(incoming, receiver)
+	}) {
+		return true, nil
 	}
 
 	t, err := pc.AddTransceiverFromKind(incoming.kind, RTPTransceiverInit{
@@ -2230,6 +2223,26 @@ func (pc *PeerConnection) handleUndeclaredSSRC(
 	pc.startReceiver(incoming, t.Receiver())
 
 	return true, nil
+}
+
+func mediaSectionStreamInfo(
+	mediaSection *sdp.MediaDescription,
+) (streamID, id string, hasRidAttribute, hasSSRCAttribute bool) {
+	for _, a := range mediaSection.Attributes {
+		switch a.Key {
+		case sdp.AttrKeyMsid:
+			if split := strings.Split(a.Value, " "); len(split) == 2 {
+				streamID = split[0]
+				id = split[1]
+			}
+		case sdp.AttrKeySSRC:
+			hasSSRCAttribute = true
+		case sdpAttributeRid:
+			hasRidAttribute = true
+		}
+	}
+
+	return streamID, id, hasRidAttribute, hasSSRCAttribute
 }
 
 // For legacy clients that didn't support urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id
