@@ -86,7 +86,7 @@ type PeerConnection struct {
 	rtpTransceivers        []*RTPTransceiver
 	nonMediaBandwidthProbe atomic.Value // RTPReceiver
 
-	onSignalingStateChangeHandler     func(SignalingState)
+	onSignalingStateChangeHandler     atomic.Pointer[func(SignalingState)]
 	onICEConnectionStateChangeHandler atomic.Pointer[func(ICEConnectionState)]
 	onConnectionStateChangeHandler    atomic.Pointer[func(PeerConnectionState)]
 	onTrackHandler                    func(*TrackRemote, *RTPReceiver)
@@ -297,19 +297,13 @@ func (pc *PeerConnection) initConfiguration(configuration Configuration) error {
 // OnSignalingStateChange sets an event handler which is invoked when the
 // peer connection's signaling state changes.
 func (pc *PeerConnection) OnSignalingStateChange(f func(SignalingState)) {
-	pc.mu.Lock()
-	defer pc.mu.Unlock()
-	pc.onSignalingStateChangeHandler = f
+	pc.onSignalingStateChangeHandler.Store(&f)
 }
 
 func (pc *PeerConnection) onSignalingStateChange(newState SignalingState) {
-	pc.mu.RLock()
-	handler := pc.onSignalingStateChangeHandler
-	pc.mu.RUnlock()
-
 	pc.log.Infof("signaling state changed to %s", newState)
-	if handler != nil {
-		go handler(newState)
+	if handler := pc.onSignalingStateChangeHandler.Load(); handler != nil && *handler != nil {
+		go (*handler)(newState)
 	}
 }
 
