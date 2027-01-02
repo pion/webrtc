@@ -6,15 +6,19 @@
 package webrtc
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/pion/ice/v5"
+	"github.com/pion/logging"
 	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -352,4 +356,53 @@ func TestICETransport_GetLocalAndRemoteParameters(t *testing.T) {
 	assert.Equal(t, answerLocalParameters.Password, offerRemoteParameters.Password)
 
 	closePairNow(t, offerer, answerer)
+}
+
+func TestICETransport_RelayPolicyIgnoresRemoteMDNSCandidates(t *testing.T) {
+	const mDNSDisabled = "mDNS is disabled"
+
+	for _, tt := range []struct {
+		policy  ICETransportPolicy
+		lite    bool
+		ignored bool
+	}{
+		{ICETransportPolicyAll, false, false},
+		{ICETransportPolicyNoHost, false, false},
+		{ICETransportPolicyRelay, false, true},
+		{ICETransportPolicyRelay, true, false},
+	} {
+		t.Run(fmt.Sprintf("%s lite=%t", tt.policy, tt.lite), func(t *testing.T) {
+			logs := &bytes.Buffer{}
+			loggerFactory := logging.NewDefaultLoggerFactory()
+			loggerFactory.Writer = logs
+			loggerFactory.DefaultLogLevel = logging.LogLevelWarn
+
+			// With mDNS disabled the agent logs every mDNS candidate it is given.
+			se := SettingEngine{LoggerFactory: loggerFactory}
+			se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+			se.SetLite(tt.lite)
+			api := NewAPI(WithSettingEngine(se))
+
+			gatherer, err := api.NewICEGatherer(ICEGatherOptions{ICEGatherPolicy: tt.policy})
+			require.NoError(t, err)
+			transport := api.NewICETransport(gatherer)
+			candidate := ICECandidate{
+				Typ: ICECandidateTypeHost, Protocol: ICEProtocolUDP, Address: "test.local", Port: 1234, Component: 1,
+			}
+
+			require.NoError(t, transport.AddRemoteCandidate(&candidate))
+			assert.Equal(t, !tt.ignored, strings.Contains(logs.String(), mDNSDisabled))
+
+			logs.Reset()
+			require.NoError(t, transport.SetRemoteCandidates([]ICECandidate{candidate}))
+			assert.Equal(t, !tt.ignored, strings.Contains(logs.String(), mDNSDisabled))
+
+			logs.Reset()
+			require.NoError(t, gatherer.updateServers(nil, ICETransportPolicyAll))
+			require.NoError(t, transport.AddRemoteCandidate(&candidate))
+			assert.Contains(t, logs.String(), mDNSDisabled)
+
+			require.NoError(t, transport.Stop())
+		})
+	}
 }

@@ -8,6 +8,7 @@ package webrtc
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -223,6 +224,15 @@ func (g *ICEGatherer) resolveCandidateTypes() []ice.CandidateType {
 	}
 
 	return nil
+}
+
+// Relay candidates are never paired with remote mDNS candidates.
+func (g *ICEGatherer) ignoresRemoteCandidate(candidate ice.Candidate) bool {
+	g.lock.RLock()
+	defer g.lock.RUnlock()
+
+	return g.gatherPolicy == ICETransportPolicyRelay && !g.api.settingEngine.candidates.ICELite &&
+		candidate.Type() == ice.CandidateTypeHost && strings.HasSuffix(candidate.Address(), ".local")
 }
 
 func (g *ICEGatherer) sanitizedMDNSMode() ice.MulticastDNSMode {
