@@ -275,6 +275,17 @@ func TestICETransport_OnSelectedCandidatePairChange(t *testing.T) {
 	closePairNow(t, pcOffer, pcAnswer)
 }
 
+func TestICETransport_NilHandlers(t *testing.T) {
+	transport := NewAPI().NewICETransport(nil)
+	transport.OnConnectionStateChange(nil)
+	transport.OnSelectedCandidatePairChange(nil)
+
+	assert.NotPanics(t, func() {
+		transport.onConnectionStateChange(ICETransportStateConnected)
+		transport.onSelectedCandidatePairChange(nil)
+	})
+}
+
 func TestICETransport_GetSelectedCandidatePair(t *testing.T) {
 	offerer, answerer, err := newPair()
 	assert.NoError(t, err)
