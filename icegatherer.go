@@ -32,10 +32,10 @@ type ICEGatherer struct {
 	agent           *ice.Agent
 	localParameters ICEParameters
 
-	onLocalCandidateHandler         atomic.Value // func(candidate *ICECandidate)
-	onStateChangeHandler            atomic.Value // func(state ICEGathererState)
-	internalOnLocalCandidateHandler atomic.Value // func(candidate *ICECandidate)
-	internalOnStateChangeHandler    atomic.Value // func(state ICEGathererState)
+	onLocalCandidateHandler         atomic.Pointer[func(*ICECandidate)]
+	onStateChangeHandler            atomic.Pointer[func(ICEGathererState)]
+	internalOnLocalCandidateHandler atomic.Pointer[func(*ICECandidate)]
+	internalOnStateChangeHandler    atomic.Pointer[func(ICEGathererState)]
 
 	// Used for GatheringCompletePromise
 	onGatheringCompleteHandler atomic.Pointer[func()]
@@ -581,21 +581,21 @@ func (g *ICEGatherer) GetLocalCandidates() ([]ICECandidate, error) {
 // OnLocalCandidate sets an event handler which fires when a new local ICE candidate is available
 // Take note that the handler will be called with a nil pointer when gathering is finished.
 func (g *ICEGatherer) OnLocalCandidate(f func(*ICECandidate)) {
-	g.onLocalCandidateHandler.Store(f)
+	g.onLocalCandidateHandler.Store(&f)
 }
 
 func (g *ICEGatherer) onLocalCandidate(candidate *ICECandidate) {
-	if handler, ok := g.onLocalCandidateHandler.Load().(func(candidate *ICECandidate)); ok && handler != nil {
-		handler(candidate)
+	if handler := g.onLocalCandidateHandler.Load(); handler != nil && *handler != nil {
+		(*handler)(candidate)
 	}
-	if handler, ok := g.internalOnLocalCandidateHandler.Load().(func(candidate *ICECandidate)); ok && handler != nil {
-		handler(candidate)
+	if handler := g.internalOnLocalCandidateHandler.Load(); handler != nil && *handler != nil {
+		(*handler)(candidate)
 	}
 }
 
 // OnStateChange fires any time the ICEGatherer changes.
 func (g *ICEGatherer) OnStateChange(f func(ICEGathererState)) {
-	g.onStateChangeHandler.Store(f)
+	g.onStateChangeHandler.Store(&f)
 }
 
 // State indicates the current state of the ICE gatherer.
@@ -606,11 +606,11 @@ func (g *ICEGatherer) State() ICEGathererState {
 func (g *ICEGatherer) setState(s ICEGathererState) {
 	atomicStoreICEGathererState(&g.state, s)
 
-	if handler, ok := g.onStateChangeHandler.Load().(func(state ICEGathererState)); ok && handler != nil {
-		handler(s)
+	if handler := g.onStateChangeHandler.Load(); handler != nil && *handler != nil {
+		(*handler)(s)
 	}
-	if handler, ok := g.internalOnStateChangeHandler.Load().(func(state ICEGathererState)); ok && handler != nil {
-		handler(s)
+	if handler := g.internalOnStateChangeHandler.Load(); handler != nil && *handler != nil {
+		(*handler)(s)
 	}
 }
 

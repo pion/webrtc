@@ -37,9 +37,9 @@ type ICETransport struct {
 
 	role ICERole
 
-	onConnectionStateChangeHandler         atomic.Value // func(ICETransportState)
-	internalOnConnectionStateChangeHandler atomic.Value // func(ICETransportState)
-	onSelectedCandidatePairChangeHandler   atomic.Value // func(*ICECandidatePair)
+	onConnectionStateChangeHandler         atomic.Pointer[func(ICETransportState)]
+	internalOnConnectionStateChangeHandler atomic.Pointer[func(ICETransportState)]
+	onSelectedCandidatePairChangeHandler   atomic.Pointer[func(*ICECandidatePair)]
 
 	state atomic.Value // ICETransportState
 
@@ -295,28 +295,28 @@ func (t *ICETransport) stop(shouldGracefullyClose bool) error {
 // OnSelectedCandidatePairChange sets a handler that is invoked when a new
 // ICE candidate pair is selected.
 func (t *ICETransport) OnSelectedCandidatePairChange(f func(*ICECandidatePair)) {
-	t.onSelectedCandidatePairChangeHandler.Store(f)
+	t.onSelectedCandidatePairChangeHandler.Store(&f)
 }
 
 func (t *ICETransport) onSelectedCandidatePairChange(pair *ICECandidatePair) {
 	t.notifyConnectionChanged()
-	if handler, ok := t.onSelectedCandidatePairChangeHandler.Load().(func(*ICECandidatePair)); ok {
-		handler(pair)
+	if handler := t.onSelectedCandidatePairChangeHandler.Load(); handler != nil && *handler != nil {
+		(*handler)(pair)
 	}
 }
 
 // OnConnectionStateChange sets a handler that is fired when the ICE
 // connection state changes.
 func (t *ICETransport) OnConnectionStateChange(f func(ICETransportState)) {
-	t.onConnectionStateChangeHandler.Store(f)
+	t.onConnectionStateChangeHandler.Store(&f)
 }
 
 func (t *ICETransport) onConnectionStateChange(state ICETransportState) {
-	if handler, ok := t.onConnectionStateChangeHandler.Load().(func(ICETransportState)); ok {
-		handler(state)
+	if handler := t.onConnectionStateChangeHandler.Load(); handler != nil && *handler != nil {
+		(*handler)(state)
 	}
-	if handler, ok := t.internalOnConnectionStateChangeHandler.Load().(func(ICETransportState)); ok {
-		handler(state)
+	if handler := t.internalOnConnectionStateChangeHandler.Load(); handler != nil && *handler != nil {
+		(*handler)(state)
 	}
 }
 

@@ -85,17 +85,19 @@ func TestICEGatherer_InternalHandlers(t *testing.T) {
 
 	var states, internalStates []ICEGathererState
 	gatherer.OnStateChange(func(s ICEGathererState) { states = append(states, s) })
-	gatherer.internalOnStateChangeHandler.Store(func(s ICEGathererState) { internalStates = append(internalStates, s) })
+	onStateChange := func(s ICEGathererState) { internalStates = append(internalStates, s) }
+	gatherer.internalOnStateChangeHandler.Store(&onStateChange)
 
 	var candidates, internalCandidates int
 	gatherFinished := make(chan struct{})
 	gatherer.OnLocalCandidate(func(*ICECandidate) { candidates++ })
-	gatherer.internalOnLocalCandidateHandler.Store(func(c *ICECandidate) {
+	onLocalCandidate := func(c *ICECandidate) {
 		internalCandidates++
 		if c == nil {
 			close(gatherFinished)
 		}
-	})
+	}
+	gatherer.internalOnLocalCandidateHandler.Store(&onLocalCandidate)
 
 	require.NoError(t, gatherer.Gather())
 	<-gatherFinished

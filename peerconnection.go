@@ -87,11 +87,11 @@ type PeerConnection struct {
 	nonMediaBandwidthProbe atomic.Value // RTPReceiver
 
 	onSignalingStateChangeHandler     func(SignalingState)
-	onICEConnectionStateChangeHandler atomic.Value // func(ICEConnectionState)
-	onConnectionStateChangeHandler    atomic.Value // func(PeerConnectionState)
+	onICEConnectionStateChangeHandler atomic.Pointer[func(ICEConnectionState)]
+	onConnectionStateChangeHandler    atomic.Pointer[func(PeerConnectionState)]
 	onTrackHandler                    func(*TrackRemote, *RTPReceiver)
 	onDataChannelHandler              func(*DataChannel)
-	onNegotiationNeededHandler        atomic.Value // func()
+	onNegotiationNeededHandler        atomic.Pointer[func()]
 
 	iceGatherer   *ICEGatherer
 	iceTransport  *ICETransport
@@ -341,7 +341,7 @@ func (pc *PeerConnection) defaultOnDataChannelHandler(d *DataChannel) {
 // OnNegotiationNeeded sets an event handler which is invoked when
 // a change has occurred which requires session negotiation.
 func (pc *PeerConnection) OnNegotiationNeeded(f func()) {
-	pc.onNegotiationNeededHandler.Store(f)
+	pc.onNegotiationNeededHandler.Store(&f)
 }
 
 // onNegotiationNeeded enqueues negotiationNeededOp if necessary
@@ -397,8 +397,8 @@ func (pc *PeerConnection) negotiationNeededOp() {
 	pc.isNegotiationNeeded.Store(true)
 
 	// 4.7.3.2.7 Fire an event named negotiationneeded at connection.
-	if handler, ok := pc.onNegotiationNeededHandler.Load().(func()); ok && handler != nil {
-		handler()
+	if handler := pc.onNegotiationNeededHandler.Load(); handler != nil && *handler != nil {
+		(*handler)()
 	}
 }
 
@@ -551,7 +551,7 @@ func (pc *PeerConnection) onTrack(t *TrackRemote, r *RTPReceiver) {
 // OnICEConnectionStateChange sets an event handler which is called
 // when an ICE connection state is changed.
 func (pc *PeerConnection) OnICEConnectionStateChange(f func(ICEConnectionState)) {
-	pc.onICEConnectionStateChangeHandler.Store(f)
+	pc.onICEConnectionStateChangeHandler.Store(&f)
 }
 
 func (pc *PeerConnection) onICEConnectionStateChange(cs ICEConnectionState) {
@@ -560,22 +560,22 @@ func (pc *PeerConnection) onICEConnectionStateChange(cs ICEConnectionState) {
 	}
 	pc.iceConnectionState.Store(cs)
 	pc.log.Infof("ICE connection state changed: %s", cs)
-	if handler, ok := pc.onICEConnectionStateChangeHandler.Load().(func(ICEConnectionState)); ok && handler != nil {
-		handler(cs)
+	if handler := pc.onICEConnectionStateChangeHandler.Load(); handler != nil && *handler != nil {
+		(*handler)(cs)
 	}
 }
 
 // OnConnectionStateChange sets an event handler which is called
 // when the PeerConnectionState has changed.
 func (pc *PeerConnection) OnConnectionStateChange(f func(PeerConnectionState)) {
-	pc.onConnectionStateChangeHandler.Store(f)
+	pc.onConnectionStateChangeHandler.Store(&f)
 }
 
 func (pc *PeerConnection) onConnectionStateChange(cs PeerConnectionState) {
 	pc.connectionState.Store(cs)
 	pc.log.Infof("peer connection state changed: %s", cs)
-	if handler, ok := pc.onConnectionStateChangeHandler.Load().(func(PeerConnectionState)); ok && handler != nil {
-		go handler(cs)
+	if handler := pc.onConnectionStateChangeHandler.Load(); handler != nil && *handler != nil {
+		go (*handler)(cs)
 	}
 }
 
@@ -950,7 +950,7 @@ func (pc *PeerConnection) updateConnectionState(
 
 func (pc *PeerConnection) createICETransport() *ICETransport {
 	transport := pc.api.NewICETransport(pc.iceGatherer)
-	transport.internalOnConnectionStateChangeHandler.Store(func(state ICETransportState) {
+	onConnectionStateChange := func(state ICETransportState) {
 		var cs ICEConnectionState
 		switch state {
 		case ICETransportStateNew:
@@ -974,7 +974,8 @@ func (pc *PeerConnection) createICETransport() *ICETransport {
 		}
 		pc.onICEConnectionStateChange(cs)
 		pc.updateConnectionState(cs, pc.dtlsTransport.State())
-	})
+	}
+	transport.internalOnConnectionStateChangeHandler.Store(&onConnectionStateChange)
 
 	return transport
 }
