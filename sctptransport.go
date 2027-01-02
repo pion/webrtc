@@ -12,6 +12,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 	"weak"
 
@@ -82,8 +83,8 @@ type SCTPTransport struct {
 
 	// OnStateChange  func()
 
-	onErrorHandler func(error)
-	onCloseHandler func(error)
+	onErrorHandler atomic.Pointer[func(error)]
+	onCloseHandler atomic.Pointer[func(error)]
 
 	sctpAssociation            *sctp.Association
 	onDataChannelHandler       func(*DataChannel)
@@ -502,35 +503,23 @@ func (r *SCTPTransport) openAcceptedDataChannel(assoc *sctp.Association, stream 
 
 // OnError sets an event handler which is invoked when the SCTP Association errors.
 func (r *SCTPTransport) OnError(f func(err error)) {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	r.onErrorHandler = f
+	r.onErrorHandler.Store(&f)
 }
 
 func (r *SCTPTransport) onError(err error) {
-	r.lock.RLock()
-	handler := r.onErrorHandler
-	r.lock.RUnlock()
-
-	if handler != nil {
-		go handler(err)
+	if handler := r.onErrorHandler.Load(); handler != nil && *handler != nil {
+		go (*handler)(err)
 	}
 }
 
 // OnClose sets an event handler which is invoked when the SCTP Association closes.
 func (r *SCTPTransport) OnClose(f func(err error)) {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	r.onCloseHandler = f
+	r.onCloseHandler.Store(&f)
 }
 
 func (r *SCTPTransport) onClose(err error) {
-	r.lock.RLock()
-	handler := r.onCloseHandler
-	r.lock.RUnlock()
-
-	if handler != nil {
-		go handler(err)
+	if handler := r.onCloseHandler.Load(); handler != nil && *handler != nil {
+		go (*handler)(err)
 	}
 }
 
