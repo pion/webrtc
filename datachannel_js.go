@@ -309,6 +309,17 @@ func (d *DataChannel) ID() *uint16 {
 	return valueToUint16Pointer(d.underlying.Get("id"))
 }
 
+// Priority returns the channel's priority, defaulting to low if the browser
+// does not expose it.
+func (d *DataChannel) Priority() PriorityType {
+	var priority PriorityType
+	if err := priority.UnmarshalText([]byte(d.underlying.Get("priority").String())); err != nil {
+		return PriorityTypeLow
+	}
+
+	return priority
+}
+
 // ReadyState represents the state of the DataChannel object.
 func (d *DataChannel) ReadyState() DataChannelState {
 	return newDataChannelState(d.underlying.Get("readyState").String())

@@ -45,6 +45,7 @@ type ICETransport struct {
 
 	gatherer *ICEGatherer
 	conn     net.Conn
+	markings sync.Map // SSRC to *rtpMarking on the selected pair
 
 	packetLock        sync.Mutex
 	connectionChanged chan struct{}
@@ -241,6 +242,8 @@ func (t *ICETransport) restart() error {
 		return fmt.Errorf("%w: unable to restart ICETransport", errICEAgentNotExist)
 	}
 
+	t.markings.Clear()
+
 	return t.gatherer.gather(true)
 }
 
@@ -299,6 +302,7 @@ func (t *ICETransport) OnSelectedCandidatePairChange(f func(*ICECandidatePair)) 
 }
 
 func (t *ICETransport) onSelectedCandidatePairChange(pair *ICECandidatePair) {
+	t.markings.Clear()
 	t.notifyConnectionChanged()
 	if handler := t.onSelectedCandidatePairChangeHandler.Load(); handler != nil && *handler != nil {
 		(*handler)(pair)
@@ -426,6 +430,9 @@ func (t *ICETransport) GetRemoteParameters() (ICEParameters, error) {
 }
 
 func (t *ICETransport) setState(i ICETransportState) {
+	if i != ICETransportStateConnected && i != ICETransportStateCompleted {
+		t.markings.Clear()
+	}
 	t.state.Store(i)
 	t.notifyConnectionChanged()
 }
@@ -610,7 +617,7 @@ func (t *ICETransport) write(packet []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	}
 
-	n, err := conn.Write(packet)
+	n, err := t.writeWithPriority(conn, packet)
 	if errors.Is(err, ice.ErrNoCandidatePairs) {
 		return 0, nil
 	}

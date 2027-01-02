@@ -2829,10 +2829,14 @@ func (pc *PeerConnection) newTransceiverFromTrack(
 		return t, err
 	}
 
-	// Allow RTPTransceiverInit to override SSRC
-	if sender != nil && len(sender.trackEncodings) == 1 &&
-		len(init) == 1 && len(init[0].SendEncodings) == 1 && init[0].SendEncodings[0].SSRC != 0 {
-		sender.trackEncodings[0].ssrc = init[0].SendEncodings[0].SSRC
+	if len(init) == 1 && len(init[0].SendEncodings) > 0 {
+		encodings := init[0].SendEncodings
+		if err = sender.setPriorities(encodings); err != nil {
+			return nil, err
+		}
+		if len(encodings) == 1 && encodings[0].SSRC != 0 {
+			sender.trackEncodings[0].ssrc = encodings[0].SSRC
+		}
 	}
 
 	return newRTPTransceiver(receiver, sender, direction, track.Kind(), pc.api), nil
@@ -2930,6 +2934,9 @@ func (pc *PeerConnection) CreateDataChannel(label string, options *DataChannelIn
 	// https://w3c.github.io/webrtc-pc/#peer-to-peer-data-api (Step #19)
 	if options != nil {
 		params.ID = options.ID
+		if options.Priority != nil {
+			params.Priority = *options.Priority
+		}
 	}
 
 	if options != nil { //nolint:nestif

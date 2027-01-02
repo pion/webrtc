@@ -73,6 +73,7 @@ type DTLSTransport struct {
 	simulcastStreams            []simulcastStreamPair
 	pendingRTCPAliases          map[*trackStreamFuture]struct{}
 	srtpReady                   chan struct{}
+	rtpScheduler                rtpScheduler
 	srtpWanted                  bool // media was negotiated, guarded by lock
 	srtpCanStart                bool // DTLS is connected, guarded by lock
 

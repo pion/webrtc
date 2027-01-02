@@ -817,7 +817,7 @@ func dataChannelInitToValue(options *DataChannelInit) js.Value {
 	}
 
 	maxPacketLifeTime := uint16PointerToValue(options.MaxPacketLifeTime)
-	return js.ValueOf(map[string]any{
+	out := map[string]any{
 		"ordered":           boolPointerToValue(options.Ordered),
 		"maxPacketLifeTime": maxPacketLifeTime,
 		// See https://bugs.chromium.org/p/chromium/issues/detail?id=696681
@@ -827,11 +827,31 @@ func dataChannelInitToValue(options *DataChannelInit) js.Value {
 		"protocol":          stringPointerToValue(options.Protocol),
 		"negotiated":        boolPointerToValue(options.Negotiated),
 		"id":                uint16PointerToValue(options.ID),
-	})
+	}
+	if options.Priority != nil {
+		out["priority"] = stringEnumToValueOrUndefined(options.Priority.String())
+	}
+	return js.ValueOf(out)
 }
 
 func rtpTransceiverInitInitToValue(init RTPTransceiverInit) js.Value {
 	return js.ValueOf(map[string]any{
-		"direction": init.Direction.String(),
+		"direction":     stringEnumToValueOrUndefined(init.Direction.String()),
+		"sendEncodings": rtpEncodingsToValue(init.SendEncodings),
 	})
+}
+
+func rtpEncodingsToValue(encodings []RTPEncodingParameters) js.Value {
+	if len(encodings) == 0 {
+		return js.Undefined()
+	}
+	values := make([]any, len(encodings))
+	for i, encoding := range encodings {
+		values[i] = map[string]any{
+			"rid":             stringToValueOrUndefined(encoding.RID),
+			"priority":        stringEnumToValueOrUndefined(encoding.Priority.String()),
+			"networkPriority": stringEnumToValueOrUndefined(encoding.NetworkPriority.String()),
+		}
+	}
+	return js.ValueOf(values)
 }
